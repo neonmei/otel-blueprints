@@ -1,0 +1,164 @@
+---
+apiVersion: opentelemetry.io/v1beta1
+kind: OpenTelemetryCollector
+metadata:
+  name: telemetry-gateway
+  namespace: platform-o11y
+spec:
+  # NOTE: app telemetry only, every scrape belongs to telemetry-agent's Target Allocator. Nothing here holds
+  # per-trace state, so it autoscales freely.
+  mode: deployment
+
+  autoscaler:
+    minReplicas: 2
+    maxReplicas: 6
+    targetCPUUtilization: 60
+
+  topologySpreadConstraints:
+  - maxSkew: 1
+    topologyKey: topology.kubernetes.io/zone
+    whenUnsatisfiable: DoNotSchedule
+    labelSelector:
+      matchLabels:
+        app.kubernetes.io/component: opentelemetry-collector
+        app.kubernetes.io/instance: platform-o11y.telemetry-gateway
+
+  hostNetwork: false
+  hostPID: false
+  # NOTE: image runs as 10001:10001, pinned here so it is not left implicit
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 10001
+    runAsGroup: 10001
+    seccompProfile:
+      type: RuntimeDefault
+  securityContext:
+    privileged: false
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop:
+      - ALL
+
+  resources:
+    requests:
+      cpu: 200m
+      memory: 256Mi
+    limits:
+      memory: 512Mi
+
+  env:
+  - name: POD_NAME
+    valueFrom:
+      fieldRef:
+        fieldPath: metadata.name
+
+  livenessProbe:
+    initialDelaySeconds: 10
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 3
+  readinessProbe:
+    periodSeconds: 5
+    timeoutSeconds: 3
+    failureThreshold: 3
+
+  config:
+    extensions:
+      health_check:
+        endpoint: 0.0.0.0:13133
+
+    receivers:
+      otlp/gateway:
+        protocols:
+          grpc:
+            endpoint: 0.0.0.0:4317
+            keepalive:
+              server_parameters:
+                max_connection_age: 5m
+          http:
+            endpoint: 0.0.0.0:4318
+
+    processors:
+      # NOTE: memory_limiter goes first in every pipeline so it can refuse data before anything else allocates, batch goes last.
+      memory_limiter:
+        check_interval: 1s
+        limit_percentage: 80
+        spike_limit_percentage: 25
+      # NOTE: every replica counts its own share of each series, so its pod name becomes a label. A resource attribute
+      # would not do, Prometheus keeps those in target_info instead of in the series identity.
+      transform/replica:
+        error_mode: ignore
+        metric_statements:
+        - set(datapoint.attributes["otelcol.replica"], "${env:POD_NAME}")
+      batch:
+        send_batch_size: 10000
+        send_batch_max_size: 11000
+        timeout: 2s
+
+    connectors:
+      # NOTE: cumulative like everything else the gateway exports, a cumulative-only backend drops delta points.
+      # metrics_expiration forgets series whose spans stopped arriving, so memory does not grow forever.
+      spanmetrics:
+        aggregation_temporality: AGGREGATION_TEMPORALITY_CUMULATIVE
+        metrics_expiration: 5m
+        dimensions:
+        - name: http.response.status_code
+
+    exporters:
+      # NOTE: placeholder for every signal until the gateway gets a real backend.
+      debug:
+        verbosity: basic
+
+    service:
+      telemetry:
+        metrics:
+          level: detailed
+          readers:
+          - periodic:
+              interval: 10000
+              exporter:
+                otlp:
+                  default_histogram_aggregation: base2_exponential_bucket_histogram
+                  endpoint: http://127.0.0.1:4318
+                  protocol: http/protobuf
+                  temporality_preference: cumulative
+        logs:
+          encoding: json
+      extensions:
+      - health_check
+      pipelines:
+        traces:
+          receivers:
+          - otlp/gateway
+          processors:
+          - memory_limiter
+          - batch
+          exporters:
+          - spanmetrics
+          - debug
+        metrics:
+          receivers:
+          - otlp/gateway
+          processors:
+          - memory_limiter
+          - batch
+          exporters:
+          - debug
+        metrics/spanmetrics:
+          receivers:
+          - spanmetrics
+          processors:
+          - memory_limiter
+          - transform/replica
+          - batch
+          exporters:
+          - debug
+        logs:
+          receivers:
+          - otlp/gateway
+          processors:
+          - memory_limiter
+          - batch
+          exporters:
+          - debug

@@ -1,0 +1,74 @@
+#+title: Sidecar
+
+This example showcases a Sidecar pattern, where every app pod gets its own collector injected by the OpenTelemetry Operator (technically, this is also an agent pattern, but I like to differentiate them). I've seen this pattern used at scale at MercadoLibre and it has quite the goodies, because it enables doing broad-telemetry manipulation without depending on proper implementations by the SDKs (once you go deep enough, you'll notice SDKs are of varying quality), so you can inject resource-level things, perform temporality manipulation, general level redaction and filtering and such. Eventually, this may ship to either an ~Agent~ (better for starting) or, on more complex multi-tiered architectures directly to a gateway.
+
+In this example the ~szgen~ Deployment carries the ~sidecar.opentelemetry.io/inject: "platform-o11y/telemetry-sidecar"~ annotation, the operator's mutating webhook sees it at pod admission and adds an ~otc-container~ running the config from the ~telemetry-sidecar~ ~OpenTelemetryCollector~. The ~namespace/name~ form lets every app namespace share a single definition owned by the platform in ~platform-o11y~ (a bare name would be looked up in the pod's namespace).
+
+The operator inlines the collector config into the sidecar's ~OTEL_CONFIG~ env var, so nothing has to exist in the app namespace for it. Anything the CR references through ~env~, ~envFrom~, ~volumes~ or ~configMaps~ is copied verbatim into the app pod though, so those Secrets/ConfigMaps must exist in each app namespace. Edits to the shared CR only reach pods created afterwards, existing workloads need a rollout restart.
+
+The sidecar stamps a ~platform.id~ resource attribute taken from the pod's ~platform.shenzhou.io/id~ label through the Downward API, which resolves inside each app pod, so the shared definition still yields a per-app value.
+
+The app is [[https://github.com/neonmei/szgen][szgen]] generating synthetic metrics. Its default OTLP endpoint is already ~127.0.0.1:4317~, which is where the sidecar listens, and the sidecar prints whatever arrives with the ~debug~ exporter. The tasks live in ~szgen-config.yaml~ (rendered as a hashed ConfigMap so edits roll the pod), and since szgen has no "run forever" the single counter task uses a huge ~count~.
+
+To chain it into [[file:../2-gateway-infra/README.org][2-gateway-infra]] uncomment the ~otlp_grpc/gateway~ exporter and swap it for ~debug~ in the pipelines.
+
+#+begin_src d2 :file diagram.png :flags "--scale 1 --sketch" :exports results
+vars: {
+  d2-config: {
+    layout-engine: elk
+  }
+}
+
+direction: down
+
+classes: {
+  sidecar: {
+    style.stroke: "#1565c0"
+    style.bold: true
+  }
+  optional: {
+    style.stroke-dash: 4
+  }
+}
+
+operator: "OpenTelemetry Operator\n(mutating webhook)"
+
+config: "ConfigMap szgen-config" {
+  shape: page
+}
+
+deployment: "Deployment szgen" {
+  pod_0: "pod 0" {
+    app: "szgen"
+    otc: "otc-container" {class: sidecar}
+    app -> otc: "OTLP 127.0.0.1:4317"
+  }
+  pod_1: "pod 1" {
+    app: "szgen"
+    otc: "otc-container" {class: sidecar}
+    app -> otc: "OTLP 127.0.0.1:4317"
+  }
+  pod_2: "pod 2" {
+    app: "szgen"
+    otc: "otc-container" {class: sidecar}
+    app -> otc: "OTLP 127.0.0.1:4317"
+  }
+}
+
+gateway: "telemetry-gateway\n(2-gateway-infra)" {class: optional}
+
+operator -> deployment: "inject sidecar" {class: optional}
+config -> deployment: "tasks (mounted in every pod)"
+deployment.pod_0.otc -> gateway: "otlp_grpc/gateway (commented)" {class: optional}
+deployment.pod_1.otc -> gateway {class: optional}
+deployment.pod_2.otc -> gateway {class: optional}
+#+end_src
+
+#+RESULTS:
+[[file:diagram.png]]
+
+* Collector pipelines
+
+** telemetry-sidecar
+
+[[file:pipelines-telemetry-sidecar.png]]

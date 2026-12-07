@@ -1,0 +1,130 @@
+---
+apiVersion: opentelemetry.io/v1beta1
+kind: OpenTelemetryCollector
+metadata:
+  name: telemetry-sidecar
+  namespace: platform-o11y
+spec:
+  mode: sidecar
+
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      memory: 128Mi
+
+  # The sidecar lives in the app pod, so the Downward API resolves the app's own labels without any RBAC.
+  env:
+  - name: PLATFORM_ID
+    valueFrom:
+      fieldRef:
+        fieldPath: metadata.labels['platform.shenzhou.io/id']
+  - name: POD_NAME
+    valueFrom:
+      fieldRef:
+        fieldPath: metadata.name
+  - name: POD_NAMESPACE
+    valueFrom:
+      fieldRef:
+        fieldPath: metadata.namespace
+  - name: NODE_NAME
+    valueFrom:
+      fieldRef:
+        fieldPath: spec.nodeName
+
+  config:
+    receivers:
+      # The app shares the pod network namespace, so localhost is enough.
+      otlp:
+        protocols:
+          grpc:
+            endpoint: localhost:4317
+          http:
+            endpoint: localhost:4318
+
+    processors:
+      # NOTE: memory_limiter goes first in every pipeline so it can refuse data before anything else allocates, batch goes last.
+      memory_limiter:
+        check_interval: 1s
+        limit_percentage: 80
+        spike_limit_percentage: 25
+      # NOTE: upsert, so the platform label wins over anything the app claims for itself.
+      resource/platform:
+        attributes:
+        - key: platform.id
+          value: ${env:PLATFORM_ID}
+          action: upsert
+        - key: environment
+          value: development
+          action: upsert
+      batch:
+        send_batch_size: 10000
+        send_batch_max_size: 11000
+        timeout: 500ms
+
+    exporters:
+      debug:
+        verbosity: basic
+      # NOTE: requires 2-gateway-infra to be deployed. The gateway recycles connections every 5m
+      # (max_connection_age), so the long-lived gRPC streams rebalance across its replicas.
+      # otlp_grpc/gateway:
+      #   endpoint: telemetry-gateway-collector.platform-o11y.svc.cluster.local:4317
+      #   tls:
+      #     insecure: true
+
+    service:
+      telemetry:
+        # NOTE: internal telemetry ignores the OTEL_RESOURCE_ATTRIBUTES the operator injects, so the pod identity is set here.
+        # The collector warns this inline map is legacy, but operator 0.161.0 does not parse the newer `attributes` list and
+        # silently replaces the whole telemetry block with its defaults.
+        resource:
+          k8s.namespace.name: ${env:POD_NAMESPACE}
+          k8s.pod.name: ${env:POD_NAME}
+          k8s.node.name: ${env:NODE_NAME}
+        metrics:
+          # NOTE: normal rather than the gateway's detailed, every app pod carries one of these.
+          level: normal
+          # NOTE: pushed into the sidecar's own otlp receiver instead of being scraped like the gateway. Annotations would
+          # have to go on the app pod and prometheus.io/port only holds one port. Going through the pipeline also stamps platform.id.
+          readers:
+          - periodic:
+              interval: 30000
+              exporter:
+                otlp:
+                  protocol: grpc
+                  endpoint: http://localhost:4317
+                  insecure: true
+        logs:
+          encoding: json
+      pipelines:
+        traces:
+          receivers:
+          - otlp
+          processors:
+          - memory_limiter
+          - resource/platform
+          - batch
+          exporters:
+          - debug
+          # - otlp_grpc/gateway
+        metrics:
+          receivers:
+          - otlp
+          processors:
+          - memory_limiter
+          - resource/platform
+          - batch
+          exporters:
+          - debug
+          # - otlp_grpc/gateway
+        logs:
+          receivers:
+          - otlp
+          processors:
+          - memory_limiter
+          - resource/platform
+          - batch
+          exporters:
+          - debug
+          # - otlp_grpc/gateway

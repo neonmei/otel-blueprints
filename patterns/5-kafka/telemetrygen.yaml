@@ -1,0 +1,41 @@
+---
+# NOTE: --rate counts spans per second, with --child-spans=3 each trace is 4 spans so this is ~5 traces/s
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: telemetrygen
+  namespace: example
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: telemetrygen
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: telemetrygen
+    spec:
+      containers:
+      - name: checkout
+        image: ghcr.io/open-telemetry/opentelemetry-collector-contrib/telemetrygen:v0.162.0
+        args:
+        - traces
+        - --otlp-endpoint=traces-gateway-collector.platform-o11y.svc.cluster.local:4317
+        - --otlp-insecure
+        - --duration=inf
+        - --child-spans=3
+        - --service=checkout
+        - --rate=20
+        securityContext:
+          runAsNonRoot: true
+          readOnlyRootFilesystem: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        resources:
+          requests:
+            cpu: 10m
+            memory: 32Mi
+          limits:
+            memory: 64Mi

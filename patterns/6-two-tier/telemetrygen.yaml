@@ -1,0 +1,63 @@
+---
+# NOTE: apps push traces and metrics over OTLP to the gateway, logs only go to stdout and the agent tails them.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: telemetrygen
+  namespace: example
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: telemetrygen
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: telemetrygen
+    spec:
+      containers:
+      - name: traces
+        image: ghcr.io/open-telemetry/opentelemetry-collector-contrib/telemetrygen:v0.162.0
+        args:
+        - traces
+        - --otlp-endpoint=telemetry-gateway-collector.platform-o11y.svc.cluster.local:4317
+        - --otlp-insecure
+        - --duration=inf
+        - --child-spans=3
+        - --service=checkout
+        - --rate=20
+        securityContext: &securityContext
+          runAsNonRoot: true
+          runAsUser: 65532
+          readOnlyRootFilesystem: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        resources: &resources
+          requests:
+            cpu: 10m
+            memory: 32Mi
+          limits:
+            memory: 64Mi
+      - name: metrics
+        image: ghcr.io/open-telemetry/opentelemetry-collector-contrib/telemetrygen:v0.162.0
+        args:
+        - metrics
+        - --otlp-endpoint=telemetry-gateway-collector.platform-o11y.svc.cluster.local:4317
+        - --otlp-insecure
+        - --duration=inf
+        - --service=checkout
+        - --metric-type=Sum
+        - --aggregation-temporality=cumulative
+        - --rate=10
+        securityContext: *securityContext
+        resources: *resources
+      - name: logs
+        image: busybox:1.37.0
+        command:
+        - sh
+        - -c
+        - while true; do echo '{"level":"info","msg":"order placed","order.id":"'$RANDOM'"}'; sleep 1; done
+        securityContext: *securityContext
+        resources: *resources

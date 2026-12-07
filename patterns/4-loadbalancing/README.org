@@ -1,0 +1,87 @@
+#+title: Load Balancing
+
+This example showcases a *tiered Gateway* for tail sampling so we can showcase a loadbalancer pattern and exporter. So, to sum it up tail sampling decides per trace once it has seen all of it, so *every span of a trace must reach the same collector*. A plain Service in front of several replicas spreads spans round-robin and each replica would decide on fragments. Here's where load_balancing does its magic ✨
+
+So there are two tiers. ~telemetry-gateway~ is the stateless front door apps push OTLP to: its ~load_balancing~ exporter hashes the trace ID onto the current ~traces-gateway~ pods and keeps one OTLP exporter per pod. ~traces-gateway~ runs ~tail_sampling~ and keeps a trace if it has an error, is slower than 500ms, or falls in the 10% baseline. Kept traces go to ~debug~ as a placeholder; metrics and logs sent to the front tier go straight to its own ~debug~.
+
+The ~load_balancing~ exporter finds the pods with its ~k8s~ resolver, which watches the EndpointSlices of ~traces-gateway-collector-headless~ and reacts to pod changes right away. Thats why it needs get/list/watch on EndpointSlices, so the front tier runs as its own ~telemetry-gateway-lb~ ServiceAccount with a Role scoped to ~platform-o11y~ (~rbac.yaml~).
+
+Only the front tier autoscales. Every change in the number of ~traces-gateway~ pods moves trace IDs to other pods, so traces in flight at that moment get split and sampled on partial data; it runs a fixed ~replicas: 3~ and should be scaled deliberately. ~decision_cache~ softens the edges by letting late spans follow the decision already taken for their trace.
+
+~telemetrygen~ in ~example~ generates one stream per policy: fast OK traces (~checkout~, only the 10% baseline survives), error traces (~payments~, all kept) and 750ms spans (~inventory~, all kept).
+
+~telemetry-gateway~ has the same name as the one in [[file:../2-gateway-infra/README.org][2-gateway-infra]], so applying this pattern replaces it (and drops its scrapes). Delete that CR first, the mode changes from StatefulSet to Deployment.
+
+#+begin_src d2 :file diagram.png :flags "--scale 1 --sketch" :exports results
+vars: {
+  d2-config: {
+    layout-engine: elk
+  }
+}
+
+direction: down
+
+classes: {
+  gateway: {
+    style.stroke: "#1565c0"
+    style.bold: true
+  }
+  sampler: {
+    style.stroke: "#2e7d32"
+    style.bold: true
+  }
+  control: {
+    style.stroke-dash: 4
+  }
+}
+
+gen: "telemetrygen (example)\ncheckout ok / payments error / inventory slow"
+
+svc: "Service\n:4317 grpc / :4318 http" {
+  shape: oval
+}
+
+slices: "EndpointSlices\ntraces-gateway-collector-headless" {
+  shape: page
+}
+
+front: "Deployment telemetry-gateway\nload_balancing, routing_key: traceID" {
+  gw_0: "gateway-0" {class: gateway}
+  gw_1: "gateway-1" {class: gateway}
+  gw_n: "gateway-N" {class: gateway}
+}
+
+back: "Deployment traces-gateway\ntail_sampling, fixed replicas" {
+  label.near: bottom-center
+  tg_0: "traces-0" {class: sampler}
+  tg_1: "traces-1" {class: sampler}
+  tg_2: "traces-2" {class: sampler}
+}
+
+debug: "debug exporter\n(placeholder backend)" {
+  shape: page
+}
+
+gen -> svc: "OTLP push"
+svc -> front: "any replica"
+slices -> front: "k8s resolver watch" {class: control}
+
+front -> back.tg_0: "trace 1a2f…"
+front -> back.tg_1: "trace 7c4e…"
+front -> back.tg_2: "trace e90b…"
+
+back -> debug: "errors + slow (>500ms) + 10% baseline"
+#+end_src
+
+#+RESULTS:
+[[file:diagram.png]]
+
+* Collector pipelines
+
+** telemetry-gateway
+
+[[file:pipelines-telemetry-gateway.png]]
+
+** traces-gateway
+
+[[file:pipelines-traces-gateway.png]]

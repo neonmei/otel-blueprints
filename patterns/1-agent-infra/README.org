@@ -1,0 +1,121 @@
+#+title: Infra Agent
+
+Here we have 2-3 nodes as an example and we see ~platform-otel-collector~ scraping logs pods with metrics. This is a classic daemonset or agent architecture where each OTel pods sits on each node and works at that scope.
+
+This I think is the only one of the "core 3" that holds on its own across all telemetry types. You can pull logs, receive metrics and traces comfortably. The others may end up lacking log and other type of per-node goodies in itself.
+
+#+begin_src d2 :file diagram.png :flags "--scale 1 --sketch" :exports results
+direction: down
+
+classes: {
+  agent: {
+    style.stroke: "#1565c0"
+    style.bold: true
+  }
+  control: {
+    style.stroke-dash: 4
+  }
+  node: {
+    label.near: bottom-center
+  }
+  pods: {
+    label: pods
+    style.stroke-dash: 2
+  }
+  unscraped: {
+    style.stroke: "#9e9e9e"
+    style.font-color: "#757575"
+  }
+}
+
+ta: "Target Allocator\nallocationStrategy: per-node"
+
+cluster: "DaemonSet telemetry-agent: one agent pod per node" {
+  label.near: bottom-center
+
+  node_1: "Node 1" {
+    class: node
+    kubelet: "kubelet / cadvisor"
+    logs: "/var/log/pods" {shape: cylinder}
+    agent: "telemetry-agent" {class: agent}
+
+    pods: {
+      class: pods
+      grid-columns: 1
+      node_exporter: "node-exporter"
+      coredns: "coredns"
+      checkout: "checkout\n(not scraped)" {class: unscraped}
+    }
+
+    agent -> kubelet: scrape
+    agent -> pods.node_exporter: scrape
+    agent -> pods.coredns: scrape
+    pods -> logs: stdout/stderr
+    agent -> logs: tail
+  }
+
+  node_2: "Node 2" {
+    class: node
+    kubelet: "kubelet / cadvisor"
+    logs: "/var/log/pods" {shape: cylinder}
+    agent: "telemetry-agent" {class: agent}
+
+    pods: {
+      class: pods
+      grid-columns: 1
+      node_exporter: "node-exporter"
+      ksm: "kube-state-metrics"
+      payments: "payments\n(not scraped)" {class: unscraped}
+    }
+
+    agent -> kubelet: scrape
+    agent -> pods.node_exporter: scrape
+    agent -> pods.ksm: scrape
+    pods -> logs: stdout/stderr
+    agent -> logs: tail
+  }
+
+  node_n: "Node N" {
+    class: node
+    kubelet: "kubelet / cadvisor"
+    logs: "/var/log/pods" {shape: cylinder}
+    agent: "telemetry-agent" {class: agent}
+
+    pods: {
+      class: pods
+      grid-columns: 1
+      node_exporter: "node-exporter"
+      karpenter: "karpenter"
+      frontend: "frontend\n(not scraped)" {class: unscraped}
+    }
+
+    agent -> kubelet: scrape
+    agent -> pods.node_exporter: scrape
+    agent -> pods.karpenter: scrape
+    pods -> logs: stdout/stderr
+    agent -> logs: tail
+  }
+}
+
+ta -> cluster.node_1.agent: "node 1 targets" {class: control}
+ta -> cluster.node_2.agent: "node 2 targets" {class: control}
+ta -> cluster.node_n.agent: "node N targets" {class: control}
+#+end_src
+
+#+RESULTS:
+[[file:diagram.png]]
+
+
+Features showcased:
+- daemonset architecture
+- target allocator (with Monitor CRDs)
+- log collection
+- enrichment
+- batch/memorylimiter pattern
+- hardening
+
+* Collector pipelines
+
+** telemetry-agent
+
+[[file:pipelines-telemetry-agent.png]]

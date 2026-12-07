@@ -1,0 +1,155 @@
+---
+apiVersion: opentelemetry.io/v1beta1
+kind: OpenTelemetryCollector
+metadata:
+  name: telemetry-gateway
+  namespace: platform-o11y
+spec:
+  # NOTE: this tier holds no state (spans only pass through on their way to traces-gateway), so a Deployment
+  # that autoscales freely is enough. No Target Allocator or scrapes here, see 2-gateway-infra for those.
+  mode: deployment
+  serviceAccount: telemetry-gateway-lb
+
+  autoscaler:
+    minReplicas: 2
+    maxReplicas: 6
+    targetCPUUtilization: 60
+
+  topologySpreadConstraints:
+  - maxSkew: 1
+    topologyKey: topology.kubernetes.io/zone
+    whenUnsatisfiable: DoNotSchedule
+    labelSelector:
+      matchLabels:
+        app.kubernetes.io/component: opentelemetry-collector
+        app.kubernetes.io/instance: platform-o11y.telemetry-gateway
+
+  # NOTE: the gateway only needs network access, so no host namespaces and no hostPath volumes
+  hostNetwork: false
+  hostPID: false
+  # NOTE: image runs as 10001:10001, pinned here so it is not left implicit
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 10001
+    runAsGroup: 10001
+    seccompProfile:
+      type: RuntimeDefault
+  # NOTE: receivers listen on unprivileged ports (4317/4318) and nothing writes to disk,
+  # so no capabilities and a read-only root filesystem are enough
+  securityContext:
+    privileged: false
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop:
+      - ALL
+
+  resources:
+    requests:
+      cpu: 200m
+      memory: 256Mi
+    limits:
+      memory: 512Mi
+
+  # NOTE: the operator only renders these probes when the health_check extension is enabled, and takes
+  # path/port from it. Fields here only tune timing.
+  livenessProbe:
+    initialDelaySeconds: 10
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 3
+  readinessProbe:
+    periodSeconds: 5
+    timeoutSeconds: 3
+    failureThreshold: 3
+
+  config:
+    extensions:
+      health_check:
+        endpoint: 0.0.0.0:13133
+
+    receivers:
+      otlp/gateway:
+        protocols:
+          grpc:
+            endpoint: 0.0.0.0:4317
+            keepalive:
+              server_parameters:
+                max_connection_age: 5m
+          http:
+            endpoint: 0.0.0.0:4318
+
+    processors:
+      # NOTE: memory_limiter goes first in every pipeline so it can refuse data before anything else allocates, batch goes last.
+      memory_limiter:
+        check_interval: 1s
+        limit_percentage: 80
+        spike_limit_percentage: 25
+      batch:
+        send_batch_size: 10000
+        send_batch_max_size: 11000
+        timeout: 2s
+
+    exporters:
+      # NOTE: tail sampling needs every span of a trace on the same collector, a plain Service would spread them
+      # across replicas. load_balancing hashes the trace ID onto the current set of traces-gateway pods and keeps
+      # one OTLP exporter per pod. Batches are split per trace, so batch before it is fine.
+      load_balancing/traces:
+        routing_key: traceID
+        protocol:
+          otlp:
+            tls:
+              insecure: true
+        # NOTE: watches the Service's EndpointSlices (see rbac.yaml), so pod changes are picked up right away
+        # instead of after a DNS re-resolution.
+        resolver:
+          k8s:
+            service: traces-gateway-collector-headless.platform-o11y
+            ports:
+            - 4317
+      # NOTE: placeholder for metrics and logs until the gateway gets a real backend.
+      debug:
+        verbosity: basic
+
+    service:
+      telemetry:
+        metrics:
+          level: detailed
+          readers:
+          - periodic:
+              interval: 10000
+              exporter:
+                otlp:
+                  default_histogram_aggregation: base2_exponential_bucket_histogram
+                  endpoint: http://127.0.0.1:4318
+                  protocol: http/protobuf
+                  temporality_preference: cumulative
+        logs:
+          encoding: json
+      extensions:
+      - health_check
+      pipelines:
+        traces:
+          receivers:
+          - otlp/gateway
+          processors:
+          - memory_limiter
+          - batch
+          exporters:
+          - load_balancing/traces
+        metrics:
+          receivers:
+          - otlp/gateway
+          processors:
+          - memory_limiter
+          - batch
+          exporters:
+          - debug
+        logs:
+          receivers:
+          - otlp/gateway
+          processors:
+          - memory_limiter
+          - batch
+          exporters:
+          - debug

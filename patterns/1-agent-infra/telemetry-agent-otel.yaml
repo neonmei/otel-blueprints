@@ -1,0 +1,343 @@
+---
+apiVersion: opentelemetry.io/v1beta1
+kind: OpenTelemetryCollector
+metadata:
+  name: telemetry-agent
+  namespace: platform-o11y
+spec:
+  mode: daemonset
+  serviceAccount: otel-collector
+  priorityClassName: system-cluster-critical
+  targetAllocator:
+    enabled: true
+    serviceAccount: otel-targetallocator
+    allocationStrategy: per-node
+    filterStrategy: relabel-config
+    prometheusCR:
+      enabled: true
+      scrapeInterval: 1m0s
+      serviceMonitorSelector: {}
+    # NOTE: image runs as 65532:65532 (distroless nonroot), pinned here so it is not left implicit
+    podSecurityContext:
+      runAsNonRoot: true
+      runAsUser: 65532
+      runAsGroup: 65532
+      seccompProfile:
+        type: RuntimeDefault
+    securityContext:
+      privileged: false
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      capabilities:
+        drop:
+        - ALL
+    resources:
+      requests:
+        cpu: 50m
+        memory: 128Mi
+      limits:
+        cpu: 500m
+        memory: 256Mi
+
+  # NOTE: the only host access is the read-only /var/log mount below, no host namespaces
+  hostNetwork: false
+  hostPID: false
+  # NOTE: /var/log/pods is 0750 root:root and its logs 0640 root:root, so filelog has to run as UID 0.
+  # With every capability dropped root has no DAC_OVERRIDE/DAC_READ_SEARCH: it reads these files only
+  # because it owns them, and anything not owned by root still gets normal permission checks.
+  podSecurityContext:
+    runAsNonRoot: false
+    runAsUser: 0
+    runAsGroup: 0
+    seccompProfile:
+      type: RuntimeDefault
+  # NOTE: no file_storage extension, filelog keeps offsets in memory, so nothing writes to disk
+  securityContext:
+    privileged: false
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop:
+      - ALL
+
+  volumes:
+  - name: varlogs
+    hostPath:
+      path: /var/log
+  volumeMounts:
+  - name: varlogs
+    mountPath: /var/log
+    readOnly: true
+  env:
+  - name: K8S_NODE_NAME
+    valueFrom:
+      fieldRef:
+        fieldPath: spec.nodeName
+  # NOTE: the API keys only ever live in the pod env. The config below references them as ${env:...},
+  # so they never show up in the rendered ConfigMap.
+  envFrom:
+  - secretRef:
+      name: platform-agent-grafana-cloud
+
+  tolerations:
+  - operator: Exists
+
+  # NOTE for readers: memory_limiter limit_percentage is computed against the cgroup memory limit
+  # without one it falls back to total node memory. The operator also derives GOMAXPROCS from limits.cpu.
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+
+  # NOTE: the operator only renders these probes when the health_check extension is enabled, and takes
+  # path/port from it. Fields here only tune timing.
+  livenessProbe:
+    initialDelaySeconds: 10
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 3
+  readinessProbe:
+    periodSeconds: 5
+    timeoutSeconds: 3
+    failureThreshold: 3
+
+  config:
+    extensions:
+      health_check:
+        endpoint: 0.0.0.0:13133
+      # NOTE: metrics and logs are separate Grafana Cloud instances, each with its own user and key
+      basicauth/grafana_cloud_metrics:
+        client_auth:
+          username: ${env:GRAFANA_CLOUD_METRICS_USERNAME}
+          password: ${env:GRAFANA_CLOUD_METRICS_API_KEY}
+      basicauth/grafana_cloud_logs:
+        client_auth:
+          username: ${env:GRAFANA_CLOUD_LOKI_USERNAME}
+          password: ${env:GRAFANA_CLOUD_LOKI_API_KEY}
+
+    receivers:
+      # NOTE: only takes the agent's own telemetry, see service.telemetry. A static scrape of :8888 would go through
+      # the per-node Target Allocator, which has no node to place it on.
+      otlp/self:
+        protocols:
+          http:
+            endpoint: 127.0.0.1:4318
+      prometheus:
+        config:
+          scrape_configs:
+          #####################
+          - job_name: integrations/kubernetes/cadvisor
+            # NOTE: role node already targets each kubelet on InternalIP:10250, no apiserver proxy hop.
+            # The kubelet serving certs are signed by the cluster CA, so the SA ca.crt verifies them.
+            bearer_token_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+            kubernetes_sd_configs:
+              - role: node
+            metrics_path: /metrics/cadvisor
+            scheme: https
+            tls_config:
+              ca_file: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+              insecure_skip_verify: false
+
+          - job_name: integrations/kubernetes/kubelet
+            # NOTE: role node already targets each kubelet on InternalIP:10250, no apiserver proxy hop.
+            # The kubelet serving certs are signed by the cluster CA, so the SA ca.crt verifies them.
+            bearer_token_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+            kubernetes_sd_configs:
+              - role: node
+            metrics_path: /metrics
+            scheme: https
+            tls_config:
+              ca_file: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+              insecure_skip_verify: false
+
+      filelog/k8s:
+        include:
+          - /var/log/pods/*/*/*.log
+        exclude:
+          - /var/log/pods/*/istio-init/*.log
+          - /var/log/pods/*/istio-proxy/*.log
+          - /var/log/pods/platform-o11y*/*/*.log
+        start_at: end
+        include_file_path: true
+        include_file_name: false
+        operators:
+          - type: container
+            # EKS path nomenclature does not work
+            add_metadata_from_filepath: false
+
+          # Extract metadata from file path
+          - type: regex_parser
+            id: extract_metadata_from_filepath
+            # Pod UID is not always 36 characters long
+            regex: '^.*\/(?P<namespace>[^_]+)_(?P<pod_name>[^_]+)_(?P<uid>[a-f0-9\-]{16,36})\/(?P<container_name>[^\._]+)\/(?P<restart_count>\d+)\.log$'
+            parse_from: attributes["log.file.path"]
+            cache:
+              size: 128 # default maximum amount of Pods per Node is 110
+          # If: log is json parse the string, structure the data and discard the raw body
+          - type: json_parser
+            parse_from: body
+            if: 'body matches "^\\{"'
+          - type: remove
+            field: body
+            if: 'body matches "^\\{"'
+          # Move attributes around
+          - type: move
+            from: attributes["log.file.path"]
+            to: resource["filename"]
+          - type: move
+            from: attributes.container_name
+            to: resource["container"]
+          - type: move
+            from: attributes.namespace
+            to: resource["namespace"]
+          - type: move
+            from: attributes.pod_name
+            to: resource["pod"]
+          # NOTE: this is what k8sattributes associates on. As a log record attribute named 'uid' it is invisible to the processor, it has to be k8s.pod.uid on the resource.
+          - type: move
+            from: attributes.uid
+            to: resource["k8s.pod.uid"]
+    processors:
+      # NOTE: memory_limiter goes first in every pipeline so it can refuse data before anything else allocates, batch goes last.
+      memory_limiter:
+        check_interval: 1s
+        limit_percentage: 80
+        spike_limit_percentage: 25
+      batch:
+        send_batch_size: 10000
+        send_batch_max_size: 11000
+        timeout: 500ms
+      # NOTE: same denylist as the gateway, see the note there. On logs it also covers the fields
+      # json_parser lifts out of structured bodies, but a plain-text body is never inspected.
+      transform/drop_identity_attributes:
+        error_mode: ignore
+        metric_statements:
+        - context: datapoint
+          statements:
+          - delete_matching_keys(attributes, "(?i)^(enduser[._].+|user[._](id|name|full_name|email|hash|roles)|customer[._].+|session[._]id|client[._]address|http[._]client[._]ip|.*e[-_]?mail.*|.*phone.*|.*(password|passwd|api[._]?key|access[._]token|auth[._]token|authorization)|(.+[._])?(dni|cuit|cuil|rut|ssn|national[._]id|tax[._]id|card[._]number))$$")
+        - context: resource
+          statements:
+          - delete_matching_keys(attributes, "(?i)^(enduser[._].+|user[._](id|name|full_name|email|hash|roles)|customer[._].+|session[._]id|client[._]address|http[._]client[._]ip|.*e[-_]?mail.*|.*phone.*|.*(password|passwd|api[._]?key|access[._]token|auth[._]token|authorization)|(.+[._])?(dni|cuit|cuil|rut|ssn|national[._]id|tax[._]id|card[._]number))$$")
+        log_statements:
+        - context: log
+          statements:
+          - delete_matching_keys(attributes, "(?i)^(enduser[._].+|user[._](id|name|full_name|email|hash|roles)|customer[._].+|session[._]id|client[._]address|http[._]client[._]ip|.*e[-_]?mail.*|.*phone.*|.*(password|passwd|api[._]?key|access[._]token|auth[._]token|authorization)|(.+[._])?(dni|cuit|cuil|rut|ssn|national[._]id|tax[._]id|card[._]number))$$")
+        - context: resource
+          statements:
+          - delete_matching_keys(attributes, "(?i)^(enduser[._].+|user[._](id|name|full_name|email|hash|roles)|customer[._].+|session[._]id|client[._]address|http[._]client[._]ip|.*e[-_]?mail.*|.*phone.*|.*(password|passwd|api[._]?key|access[._]token|auth[._]token|authorization)|(.+[._])?(dni|cuit|cuil|rut|ssn|national[._]id|tax[._]id|card[._]number))$$")
+      k8sattributes:
+        extract:
+          metadata:
+          - k8s.namespace.name
+          - k8s.deployment.name
+          - k8s.statefulset.name
+          - k8s.daemonset.name
+          - k8s.cronjob.name
+          - k8s.job.name
+          - k8s.node.name
+          - k8s.pod.name
+        filter:
+          node_from_env_var: K8S_NODE_NAME
+        passthrough: false
+        pod_association:
+        - sources:
+          - from: resource_attribute
+            name: k8s.pod.ip
+        - sources:
+          - from: resource_attribute
+            name: k8s.pod.uid
+        - sources:
+          - from: connection
+      # NOTE: k8snode is the only detector that pays for itself here.
+      resource_detection:
+        detectors:
+        - k8snode
+        k8snode:
+          auth_type: serviceAccount
+          node_from_env_var: K8S_NODE_NAME
+        override: false
+        timeout: 2s
+
+    exporters:
+      prometheusremotewrite/grafana_cloud:
+        # NOTE: client settings go under http, the flat form is deprecated since v0.158.0
+        http:
+          endpoint: ${env:GRAFANA_CLOUD_METRICS_URL}
+          timeout: 30s
+          auth:
+            authenticator: basicauth/grafana_cloud_metrics
+        # NOTE: this exporter does not support sending_queue, remote_write_queue is its equivalent.
+        # The queue is in memory: it rides out short backend outages, not a pod restart.
+        remote_write_queue:
+          enabled: true
+          queue_size: 10000
+          num_consumers: 5
+        retry_on_failure:
+          enabled: true
+          initial_interval: 5s
+          max_interval: 30s
+          max_elapsed_time: 300s
+      otlphttp/grafana_cloud_logs:
+        # NOTE: base URL, the exporter appends /v1/logs
+        endpoint: ${env:GRAFANA_CLOUD_LOKI_URL_OTLP}
+        timeout: 30s
+        auth:
+          authenticator: basicauth/grafana_cloud_logs
+        # NOTE: sized in log records rather than requests so the bound does not depend on batch size.
+        # In memory like the metrics queue, and memory_limiter still caps the pod before this fills.
+        sending_queue:
+          enabled: true
+          sizer: items
+          queue_size: 100000
+          num_consumers: 5
+        retry_on_failure:
+          enabled: true
+          initial_interval: 5s
+          max_interval: 30s
+          max_elapsed_time: 300s
+    service:
+      telemetry:
+        metrics:
+          level: detailed
+          readers:
+          - periodic:
+              interval: 30000
+              exporter:
+                otlp:
+                  default_histogram_aggregation: base2_exponential_bucket_histogram
+                  endpoint: http://127.0.0.1:4318
+                  protocol: http/protobuf
+                  temporality_preference: cumulative
+        logs:
+          encoding: json
+      extensions:
+      - health_check
+      - basicauth/grafana_cloud_metrics
+      - basicauth/grafana_cloud_logs
+      pipelines:
+        metrics:
+          receivers:
+          - prometheus
+          - otlp/self
+          processors:
+          - memory_limiter
+          - transform/drop_identity_attributes
+          - resource_detection
+          - k8sattributes
+          - batch
+          exporters:
+          - prometheusremotewrite/grafana_cloud
+        logs:
+          receivers:
+          - filelog/k8s
+          processors:
+          - memory_limiter
+          - transform/drop_identity_attributes
+          - resource_detection
+          - k8sattributes
+          - batch
+          exporters:
+          - otlphttp/grafana_cloud_logs

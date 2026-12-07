@@ -1,0 +1,135 @@
+---
+apiVersion: opentelemetry.io/v1beta1
+kind: OpenTelemetryCollector
+metadata:
+  name: traces-consumer
+  namespace: platform-o11y
+spec:
+  mode: deployment
+
+  # NOTE: one consumer per partition at most, replicas past the topic's 6 partitions would sit idle
+  autoscaler:
+    minReplicas: 2
+    maxReplicas: 6
+    targetCPUUtilization: 60
+
+  topologySpreadConstraints:
+  - maxSkew: 1
+    topologyKey: topology.kubernetes.io/zone
+    whenUnsatisfiable: DoNotSchedule
+    labelSelector:
+      matchLabels:
+        app.kubernetes.io/component: opentelemetry-collector
+        app.kubernetes.io/instance: platform-o11y.traces-consumer
+
+  hostNetwork: false
+  hostPID: false
+  # NOTE: image runs as 10001:10001, pinned here so it is not left implicit
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 10001
+    runAsGroup: 10001
+    seccompProfile:
+      type: RuntimeDefault
+  securityContext:
+    privileged: false
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop:
+      - ALL
+
+  resources:
+    requests:
+      cpu: 200m
+      memory: 256Mi
+    limits:
+      memory: 512Mi
+
+  livenessProbe:
+    initialDelaySeconds: 10
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 3
+  readinessProbe:
+    periodSeconds: 5
+    timeoutSeconds: 3
+    failureThreshold: 3
+
+  config:
+    extensions:
+      health_check:
+        endpoint: 0.0.0.0:13133
+
+    receivers:
+      kafka:
+        brokers:
+        - telemetry-buffer-kafka-bootstrap.platform-o11y.svc:9092
+        group_id: traces-consumer
+        traces:
+          topics:
+          - otlp_spans
+          encoding: otlp_proto
+        # NOTE: a new consumer group starts from what is already buffered instead of only new records
+        initial_offset: earliest
+        # NOTE: offsets are committed only once the pipeline accepted the data (at-least-once)
+        message_marking:
+          after: true
+        error_backoff:
+          enabled: true
+      # NOTE: only takes this collector's own telemetry
+      otlp:
+        protocols:
+          http:
+            endpoint: 127.0.0.1:4318
+
+    processors:
+      # NOTE: memory_limiter goes first in every pipeline so it can refuse data before anything else allocates, batch goes last.
+      memory_limiter:
+        check_interval: 1s
+        limit_percentage: 80
+        spike_limit_percentage: 25
+      batch:
+        send_batch_size: 10000
+        send_batch_max_size: 11000
+        timeout: 2s
+
+    exporters:
+      # NOTE: placeholder until consumed traces get a real backend.
+      debug:
+        verbosity: basic
+
+    service:
+      telemetry:
+        metrics:
+          level: detailed
+          readers:
+          - periodic:
+              interval: 10000
+              exporter:
+                otlp:
+                  default_histogram_aggregation: base2_exponential_bucket_histogram
+                  endpoint: http://127.0.0.1:4318
+                  protocol: http/protobuf
+                  temporality_preference: cumulative
+        logs:
+          encoding: json
+      extensions:
+      - health_check
+      pipelines:
+        traces:
+          receivers:
+          - kafka
+          processors:
+          - memory_limiter
+          - batch
+          exporters:
+          - debug
+        metrics:
+          receivers:
+          - otlp
+          processors:
+          - memory_limiter
+          - batch
+          exporters:
+          - debug

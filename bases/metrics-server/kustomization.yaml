@@ -1,0 +1,20 @@
+---
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+helmGlobals:
+  chartHome: ../../charts
+
+commonAnnotations:
+  argocd.argoproj.io/sync-wave: "-1"
+
+# NOTE: not wired into any overlay yet, EKS clusters often ship metrics-server as
+# a managed addon and v1beta1.metrics.k8s.io is a cluster-wide singleton. Check
+# that nothing else owns that APIService before adding this base to an overlay.
+helmCharts:
+- name: metrics-server
+  releaseName: metrics-server
+  namespace: platform-o11y
+  version: 3.14.0
+  valuesFile: values.yaml
+  repo: https://kubernetes-sigs.github.io/metrics-server

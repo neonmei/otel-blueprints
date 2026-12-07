@@ -1,0 +1,90 @@
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: otel-k8s-cluster-role
+rules:
+  - apiGroups:
+    - ""
+    resources:
+    - events
+    - namespaces
+    - namespaces/status
+    - nodes
+    - nodes/spec
+    - pods
+    - pods/status
+    - replicationcontrollers
+    - replicationcontrollers/status
+    - resourcequotas
+    - services
+    # NOTE: This is for cadvisor/kubelet metrics
+    - endpoints
+    verbs:
+    - get
+    - list
+    - watch
+  # NOTE: EndpointSlices live in discovery.k8s.io, listing them under the core group grants nothing.
+  - apiGroups:
+    - discovery.k8s.io
+    resources:
+    - endpointslices
+    verbs:
+    - get
+    - list
+    - watch
+  - apiGroups:
+    - apps
+    resources:
+    - daemonsets
+    - deployments
+    - replicasets
+    - statefulsets
+    verbs:
+    - get
+    - list
+    - watch
+  - apiGroups:
+    - extensions
+    resources:
+    - daemonsets
+    - deployments
+    - replicasets
+    verbs:
+    - get
+    - list
+    - watch
+  - apiGroups:
+    - batch
+    resources:
+    - jobs
+    - cronjobs
+    verbs:
+    - get
+    - list
+    - watch
+  - apiGroups:
+    - autoscaling
+    resources:
+    - horizontalpodautoscalers
+    verbs:
+    - get
+    - list
+    - watch
+  # kubeletstats
+  - apiGroups: [""]
+    resources: ["nodes/stats"]
+    verbs: ["get", "watch", "list"]
+  # NOTE: kubelet/cadvisor are scraped straight from each kubelet (:10250), which authorizes
+  # /metrics/* as nodes/metrics. nodes/proxy is deliberately absent: it covers every other kubelet
+  # path too, exec into pods included.
+  - apiGroups: [""]
+    resources: ["nodes/metrics"]
+    verbs: ["get"]
+  # NOTE: kube-apiserver and metrics-server authorize /metrics as a non-resource URL
+  - nonResourceURLs: ["/metrics"]
+    verbs: ["get"]
+  # NOTE: kube-scheduler and kube-controller-manager metrics, served by the EKS apiserver
+  - apiGroups: ["metrics.eks.amazonaws.com"]
+    resources: ["kcm/metrics", "ksh/metrics"]
+    verbs: ["get"]

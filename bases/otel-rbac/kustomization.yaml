@@ -1,0 +1,16 @@
+---
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: platform-o11y
+
+commonAnnotations:
+  argocd.argoproj.io/sync-wave: "-2"
+
+resources:
+- otel-k8s_cluster.yaml
+- talloc-k8s.yaml
+- talloc-coreos.yaml
+# This SA requires access to AWS to push metrics
+- otel-sa.yaml
+# This SA requires cluster-wide access to perform metrics endpoint discovery
+- talloc-sa.yaml

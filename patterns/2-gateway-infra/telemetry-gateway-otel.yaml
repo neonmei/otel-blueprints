@@ -1,0 +1,377 @@
+---
+apiVersion: opentelemetry.io/v1beta1
+kind: OpenTelemetryCollector
+metadata:
+  name: telemetry-gateway
+  namespace: platform-o11y
+spec:
+  mode: statefulset
+  serviceAccount: otel-collector
+  #priorityClassName: platform-cluster-o11y
+  targetAllocator:
+    enabled: true
+    serviceAccount: otel-targetallocator
+    allocationStrategy: consistent-hashing
+    filterStrategy: relabel-config
+    prometheusCR:
+      enabled: true
+      scrapeInterval: 1m0s
+      serviceMonitorSelector: {}
+    # NOTE: image runs as 65532:65532 (distroless nonroot), pinned here so it is not left implicit
+    podSecurityContext:
+      runAsNonRoot: true
+      runAsUser: 65532
+      runAsGroup: 65532
+      seccompProfile:
+        type: RuntimeDefault
+    securityContext:
+      privileged: false
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      capabilities:
+        drop:
+        - ALL
+    resources:
+      requests:
+        cpu: 50m
+        memory: 128Mi
+      limits:
+        cpu: 500m
+        memory: 256Mi
+
+  autoscaler:
+    minReplicas: 3
+    maxReplicas: 12
+    targetCPUUtilization: 60
+
+  topologySpreadConstraints:
+  - maxSkew: 1
+    topologyKey: topology.kubernetes.io/zone
+    whenUnsatisfiable: DoNotSchedule
+    labelSelector:
+      matchLabels:
+        app.kubernetes.io/component: opentelemetry-collector
+        app.kubernetes.io/instance: platform-o11y.telemetry-gateway
+
+  # NOTE: the gateway only needs network access, so no host namespaces and no hostPath volumes
+  hostNetwork: false
+  hostPID: false
+  # NOTE: image runs as 10001:10001, pinned here so it is not left implicit
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 10001
+    runAsGroup: 10001
+    seccompProfile:
+      type: RuntimeDefault
+  # NOTE: receivers listen on unprivileged ports (4317/4318/8888) and nothing writes to disk,
+  # so no capabilities and a read-only root filesystem are enough
+  securityContext:
+    privileged: false
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop:
+      - ALL
+
+  resources:
+    requests:
+      cpu: 500m
+      memory: 1Gi
+    limits:
+      cpu: null
+      memory: 1Gi
+
+
+
+  # NOTE: the operator only renders these probes when the health_check extension is enabled, and takes
+  # path/port from it. Fields here only tune timing.
+  livenessProbe:
+    initialDelaySeconds: 10
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 3
+  readinessProbe:
+    periodSeconds: 5
+    timeoutSeconds: 3
+    failureThreshold: 3
+
+  config:
+    extensions:
+      health_check:
+        endpoint: 0.0.0.0:13133
+
+    receivers:
+      otlp/gateway:
+        protocols:
+          grpc:
+            endpoint: 0.0.0.0:4317
+            keepalive:
+              server_parameters:
+                max_connection_age: 5m
+          http:
+            endpoint: 0.0.0.0:4318
+
+      prometheus:
+        config:
+          scrape_configs:
+          # NOTE: one source per target. Whatever has a ServiceMonitor (kube-state-metrics, node-exporter,
+          # CoreDNS, cert-manager, ...) comes in through the Target Allocator and is dropped below.
+          - job_name: 'kubernetes-pods-annotated'
+            scrape_interval: 30s
+            # NOTE: annotated pods that serve https are mostly self-signed
+            tls_config:
+              insecure_skip_verify: true
+            kubernetes_sd_configs:
+              - role: pod
+            relabel_configs:
+              - action: keep
+                source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_scrape]
+                regex: "true"
+              - action: drop
+                source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_name]
+                regex: kube-state-metrics
+              - action: drop
+                source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_component]
+                regex: opentelemetry-collector
+              - action: drop
+                source_labels: [__meta_kubernetes_pod_phase]
+                regex: (Pending|Succeeded|Failed|Completed)
+              - action: drop
+                source_labels: [__meta_kubernetes_pod_container_init]
+                regex: "true"
+              - action: replace
+                source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_scheme]
+                regex: (https?)
+                target_label: __scheme__
+              - action: replace
+                source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_path]
+                regex: (.+)
+                target_label: __metrics_path__
+              - action: replace
+                source_labels: [__address__, __meta_kubernetes_pod_annotation_prometheus_io_port]
+                regex: ([^:]+)(?::\d+)?;(\d+)
+                replacement: $$1:$$2
+                target_label: __address__
+              # NOTE: stable labels only, version/chart/hash labels re-create every series per rollout
+              - action: labelmap
+                regex: __meta_kubernetes_pod_label_(app|app_kubernetes_io_name|app_kubernetes_io_component|app_kubernetes_io_instance|app_kubernetes_io_part_of)
+              - action: replace
+                source_labels: [__meta_kubernetes_namespace]
+                target_label: namespace
+              - action: replace
+                source_labels: [__meta_kubernetes_pod_name]
+                target_label: pod
+              - action: replace
+                source_labels: [__meta_kubernetes_pod_node_name]
+                target_label: node
+
+          - job_name: kubernetes-service-endpoints
+            scrape_interval: 30s
+            tls_config:
+              insecure_skip_verify: true
+            kubernetes_sd_configs:
+              - role: endpoints
+            relabel_configs:
+              - action: keep
+                source_labels: [__meta_kubernetes_service_annotation_prometheus_io_scrape]
+                regex: "true"
+              # NOTE: owned by a ServiceMonitor or by a dedicated job below
+              - action: drop
+                source_labels: [__meta_kubernetes_service_label_app_kubernetes_io_name]
+                regex: kube-state-metrics|metrics-server|prometheus-node-exporter
+              - action: drop
+                source_labels: [__meta_kubernetes_service_label_k8s_app]
+                regex: kube-dns
+              - action: replace
+                source_labels: [__meta_kubernetes_service_annotation_prometheus_io_scheme]
+                regex: (https?)
+                target_label: __scheme__
+              - action: replace
+                source_labels: [__meta_kubernetes_service_annotation_prometheus_io_path]
+                regex: (.+)
+                target_label: __metrics_path__
+              - action: replace
+                source_labels: [__address__, __meta_kubernetes_service_annotation_prometheus_io_port]
+                regex: ([^:]+)(?::\d+)?;(\d+)
+                replacement: $$1:$$2
+                target_label: __address__
+              - action: labelmap
+                regex: __meta_kubernetes_service_label_(app|app_kubernetes_io_name|app_kubernetes_io_component|app_kubernetes_io_instance|app_kubernetes_io_part_of)
+              - action: replace
+                source_labels: [__meta_kubernetes_namespace]
+                target_label: namespace
+              - action: replace
+                source_labels: [__meta_kubernetes_service_name]
+                target_label: service
+              - action: replace
+                source_labels: [__meta_kubernetes_pod_name]
+                target_label: pod
+              - action: replace
+                source_labels: [__meta_kubernetes_pod_node_name]
+                target_label: node
+
+          # NOTE: the apiserver certificate carries "kubernetes" as a SAN, not the endpoint IPs
+          - job_name: kubernetes-apiservers
+            scheme: https
+            bearer_token_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+            tls_config:
+              ca_file: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+              server_name: kubernetes
+            kubernetes_sd_configs:
+              - role: endpoints
+            relabel_configs:
+              - action: keep
+                source_labels: [__meta_kubernetes_namespace, __meta_kubernetes_service_name, __meta_kubernetes_endpoint_port_name]
+                regex: default;kubernetes;https
+
+          # NOTE: EKS serves scheduler and controller-manager metrics as aggregated API paths off the
+          # apiserver, so every apiserver endpoint returns the same series: aggregate over instance, never sum.
+          - job_name: kube-scheduler
+            scheme: https
+            metrics_path: /apis/metrics.eks.amazonaws.com/v1/ksh/container/metrics
+            bearer_token_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+            tls_config:
+              ca_file: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+              server_name: kubernetes
+            kubernetes_sd_configs:
+              - role: endpoints
+            relabel_configs:
+              - action: keep
+                source_labels: [__meta_kubernetes_namespace, __meta_kubernetes_service_name, __meta_kubernetes_endpoint_port_name]
+                regex: default;kubernetes;https
+            metric_relabel_configs:
+              - action: keep
+                source_labels: [__name__]
+                regex: scheduler_.+
+
+          - job_name: kube-controller-manager
+            scheme: https
+            metrics_path: /apis/metrics.eks.amazonaws.com/v1/kcm/container/metrics
+            bearer_token_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+            tls_config:
+              ca_file: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+              server_name: kubernetes
+            kubernetes_sd_configs:
+              - role: endpoints
+            relabel_configs:
+              - action: keep
+                source_labels: [__meta_kubernetes_namespace, __meta_kubernetes_service_name, __meta_kubernetes_endpoint_port_name]
+                regex: default;kubernetes;https
+            metric_relabel_configs:
+              - action: keep
+                source_labels: [__name__]
+                regex: workqueue_.+|cronjob_controller_.+
+
+          # NOTE: keyed on namespace and Service name, the Service label differs between manifest and chart installs
+          - job_name: metrics-server
+            scheme: https
+            bearer_token_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+            tls_config:
+              insecure_skip_verify: true
+            kubernetes_sd_configs:
+              - role: endpoints
+            relabel_configs:
+              - action: keep
+                source_labels: [__meta_kubernetes_namespace, __meta_kubernetes_service_name]
+                regex: kube-system;metrics-server
+              - action: labelmap
+                regex: __meta_kubernetes_service_label_(app|app_kubernetes_io_name|app_kubernetes_io_component|app_kubernetes_io_instance|app_kubernetes_io_part_of)
+              - action: replace
+                source_labels: [__meta_kubernetes_namespace]
+                target_label: namespace
+              - action: replace
+                source_labels: [__meta_kubernetes_service_name]
+                target_label: service
+
+          - job_name: integrations/kubernetes/cadvisor
+            # NOTE: role node already targets each kubelet on InternalIP:10250, no apiserver proxy hop.
+            # The kubelet serving certs are signed by the cluster CA, so the SA ca.crt verifies them.
+            bearer_token_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+            kubernetes_sd_configs:
+              - role: node
+            metrics_path: /metrics/cadvisor
+            scheme: https
+            tls_config:
+              ca_file: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+              insecure_skip_verify: false
+
+          - job_name: integrations/kubernetes/kubelet
+            # NOTE: role node already targets each kubelet on InternalIP:10250, no apiserver proxy hop.
+            # The kubelet serving certs are signed by the cluster CA, so the SA ca.crt verifies them.
+            bearer_token_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+            kubernetes_sd_configs:
+              - role: node
+            metrics_path: /metrics
+            scheme: https
+            tls_config:
+              ca_file: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+              insecure_skip_verify: false
+
+    processors:
+      # NOTE: memory_limiter goes first in every pipeline so it can refuse data before anything else allocates, batch goes last.
+      memory_limiter:
+        check_interval: 1s
+        limit_percentage: 80
+        spike_limit_percentage: 25
+      batch:
+        send_batch_size: 10000
+        send_batch_max_size: 11000
+        timeout: 2s
+      # NOTE: Drop known expensive and unused metrics
+      filter/drop_metrics_by_name:
+        metrics:
+          exclude:
+            match_type: strict
+            metric_names:
+            - karpenter_cloudprovider_instance_type_offering_price_estimate
+            - karpenter_cloudprovider_instance_type_offering_available
+
+    exporters:
+      # NOTE: placeholder for every signal until the gateway gets a real backend.
+      debug:
+        verbosity: detailed
+
+    service:
+      telemetry:
+        metrics:
+          level: detailed
+          readers:
+          - periodic:
+              interval: 10000
+              exporter:
+                otlp:
+                  default_histogram_aggregation: base2_exponential_bucket_histogram
+                  endpoint: http://127.0.0.1:4318
+                  protocol: http/protobuf
+                  temporality_preference: cumulative
+        logs:
+          encoding: json
+      extensions:
+      - health_check
+      pipelines:
+        metrics:
+          receivers:
+          - prometheus
+          - otlp/gateway
+          processors:
+          - memory_limiter
+          - filter/drop_metrics_by_name
+          - batch
+          exporters:
+          - debug
+        traces:
+          receivers:
+          - otlp/gateway
+          processors:
+          - memory_limiter
+          - batch
+          exporters:
+          - debug
+        logs:
+          receivers:
+          - otlp/gateway
+          processors:
+          - memory_limiter
+          - batch
+          exporters:
+          - debug

@@ -1,0 +1,16 @@
+---
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# NOTE: no top-level namespace here, it would also move the operator and cert-manager out of their own namespaces.
+resources:
+- namespace.yaml
+- telemetry-sidecar-otel.yaml
+- szgen.yaml
+
+# Hashed name, so editing szgen-config.yaml rolls the szgen pod.
+configMapGenerator:
+- name: szgen-config
+  namespace: example
+  files:
+  - config.yaml=szgen-config.yaml

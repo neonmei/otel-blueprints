@@ -1,0 +1,24 @@
+---
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+helmGlobals:
+  chartHome: ../../charts
+
+# NOTE: the chart ships its own CRDs, they are too big for the client-side
+# last-applied annotation, same deal as the coreos ones.
+commonAnnotations:
+  argocd.argoproj.io/sync-wave: "-2"
+  argocd.argoproj.io/sync-options: ServerSideApply=true
+
+helmCharts:
+- name: cert-manager
+  releaseName: cert-manager
+  namespace: cert-manager
+  version: v1.21.2
+  valuesFile: values.yaml
+  repo: https://charts.jetstack.io
+  # NOTE: kustomize never talks to the cluster, so helm falls back to its built-in
+  # v1.20.0 and trips the chart's own '>= 1.22.0-0' guard. The chart branches on
+  # nothing else, this only has to clear the guard.
+  kubeVersion: 1.31.0

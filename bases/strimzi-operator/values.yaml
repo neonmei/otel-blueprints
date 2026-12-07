@@ -1,0 +1,3 @@
+# NOTE: watches only its own namespace (platform-o11y), where the Kafka clusters live
+watchNamespaces: []
+watchAnyNamespace: false

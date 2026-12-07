@@ -1,0 +1,70 @@
+---
+# NOTE: one container per tail_sampling policy, so each policy has traffic it should keep:
+# ok -> only the 10% baseline, errors -> all of it, slow -> all of it (spans over the 500ms threshold).
+# NOTE: --rate counts spans per second per worker, not traces. With --child-spans=3 each trace is 4 spans,
+# so --rate=20 is ~5 traces/s and --rate=2 is ~1 trace every 2s.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: telemetrygen
+  namespace: example
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: telemetrygen
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: telemetrygen
+    spec:
+      containers:
+      - name: ok
+        image: ghcr.io/open-telemetry/opentelemetry-collector-contrib/telemetrygen:v0.162.0
+        args:
+        - traces
+        - --otlp-endpoint=telemetry-gateway-collector.platform-o11y.svc.cluster.local:4317
+        - --otlp-insecure
+        - --duration=inf
+        - --child-spans=3
+        - --service=checkout
+        - --rate=20
+        securityContext: &securityContext
+          runAsNonRoot: true
+          readOnlyRootFilesystem: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        resources: &resources
+          requests:
+            cpu: 10m
+            memory: 32Mi
+          limits:
+            memory: 64Mi
+      - name: errors
+        image: ghcr.io/open-telemetry/opentelemetry-collector-contrib/telemetrygen:v0.162.0
+        args:
+        - traces
+        - --otlp-endpoint=telemetry-gateway-collector.platform-o11y.svc.cluster.local:4317
+        - --otlp-insecure
+        - --duration=inf
+        - --child-spans=3
+        - --service=payments
+        - --rate=2
+        - --status-code=Error
+        securityContext: *securityContext
+        resources: *resources
+      - name: slow
+        image: ghcr.io/open-telemetry/opentelemetry-collector-contrib/telemetrygen:v0.162.0
+        args:
+        - traces
+        - --otlp-endpoint=telemetry-gateway-collector.platform-o11y.svc.cluster.local:4317
+        - --otlp-insecure
+        - --duration=inf
+        - --child-spans=3
+        - --service=inventory
+        - --rate=2
+        - --span-duration=750ms
+        securityContext: *securityContext
+        resources: *resources

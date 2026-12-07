@@ -1,0 +1,12 @@
+manager:
+  collectorImage:
+    repository: ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib
+    tag: '0.162.0'
+  serviceMonitor:
+    enabled: false
+  # NOTE: per-node Target Allocators hand targets without a node (API server, EKS control plane) to a collector
+  # by consistent hashing instead of dropping them.
+  featureGatesMap:
+    operator.targetallocator.fallbackstrategy: true
+
+priorityClassName: system-cluster-critical

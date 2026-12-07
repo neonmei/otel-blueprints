@@ -1,0 +1,49 @@
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: szgen
+  namespace: example
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: szgen
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: szgen
+        platform.shenzhou.io/id: SZG
+      annotations:
+        # szgen exports OTLP gRPC to 127.0.0.1:4317 by default, which is exactly where the sidecar listens.
+        # namespace/name form, the shared sidecar definition lives in platform-o11y.
+        sidecar.opentelemetry.io/inject: "platform-o11y/telemetry-sidecar"
+    spec:
+      containers:
+      - name: szgen
+        image: ghcr.io/neonmei/szgen:0.2.1
+        args:
+        - run
+        - --config
+        - /etc/szgen/config.yaml
+        securityContext:
+          runAsNonRoot: true
+          readOnlyRootFilesystem: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        resources:
+          requests:
+            cpu: 10m
+            memory: 32Mi
+          limits:
+            memory: 64Mi
+        volumeMounts:
+        - name: config
+          mountPath: /etc/szgen
+          readOnly: true
+      volumes:
+      - name: config
+        configMap:
+          name: szgen-config

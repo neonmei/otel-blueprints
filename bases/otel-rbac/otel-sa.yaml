@@ -1,0 +1,18 @@
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name:  otel-collector
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: otel-collector-kube
+subjects:
+- kind: ServiceAccount
+  name: otel-collector
+  namespace: platform-o11y
+roleRef:
+  kind: ClusterRole
+  name: otel-k8s-cluster-role
+  apiGroup: rbac.authorization.k8s.io

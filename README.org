@@ -1,0 +1,48 @@
+# OpenTelemetry Blueprints
+
+* Overview
+This repo gather ideas, quick recipes and some diagrams for common OTel scenarios. Also, sometimes I'm lazy and I want some pre-made YAMLs for exemplification or demo purposes (with some details here and there, and some vagueness here and there). Please note that the configs are mainly there to show the overall pattern and of course, every infrastructure is different so the final config in yours should be different too :)
+
+* Making things work
+
+** General
+Apply ~patterns/0-shared~ with server-side apply, give it some time for the dependencies to work (cert-manager and otel-collector, mainly) then things should work.
+
+** kind, minikube, etc.
+
+I expect these examples to work on kind with /some/ effort. First the  ~topologySpreadConstraints~ works by adding a label on the nodes so we can fake AZs. Also we need some kubeadmConfigPatches to avoid slapping insecure tls to prometheus scrapping just to make kind certificates work:
+
+#+begin_src yaml
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+networking:
+  ipFamily: ipv4
+  apiServerAddress: '127.0.0.1'
+  apiServerPort: 6443
+kubeadmConfigPatches:
+- |
+  kind: KubeletConfiguration
+  serverTLSBootstrap: true
+nodes:
+  - role: control-plane
+    labels:
+      topology.kubernetes.io/zone: kind-a
+  - role: worker
+    labels:
+      topology.kubernetes.io/zone: kind-a
+  - role: worker
+    labels:
+      topology.kubernetes.io/zone: kind-b
+#+end_src
+
+And approve those CSRs using kubelet-csr-approver (https://postfinance.github.io/kubelet-csr-approver) or manually:
+
+#+begin_src sh
+kubectl get csr
+kubectl certificate approve csr-xxxxx
+#+end_src
+
+and it should work as expected.
+
+* Notes
+- The ~pipelines-<collector>.png~ images in each pattern's "Collector pipelines" section are rendered with [[https://www.otelbin.io][OTelBin]] ([[https://github.com/dash0hq/otelbin][dash0hq/otelbin]], Apache-2.0). Great tool! :D

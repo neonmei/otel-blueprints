@@ -1,0 +1,30 @@
+---
+# HA: two replicas so a node drain does not take `kubectl top` and HPA scaling
+# down with it. --kubelet-use-node-status-port is already in the chart defaultArgs.
+replicas: 2
+
+podDisruptionBudget:
+  enabled: true
+  maxUnavailable: 1
+
+topologySpreadConstraints:
+- maxSkew: 1
+  topologyKey: topology.kubernetes.io/zone
+  whenUnsatisfiable: ScheduleAnyway
+  labelSelector:
+    matchLabels:
+      app.kubernetes.io/name: metrics-server
+      app.kubernetes.io/instance: metrics-server
+
+# NOTE: metrics.enabled would pass --authorization-always-allow-paths=/metrics,
+# which REPLACES the apiserver default (/healthz,/livez,/readyz) and would leave
+# the probes answering 401. Pass the full list through args instead.
+metrics:
+  enabled: false
+
+args:
+- --authorization-always-allow-paths=/healthz,/livez,/readyz,/metrics
+
+# the chart one needs metrics.enabled, we keep monitors in bases/service-monitors
+serviceMonitor:
+  enabled: false

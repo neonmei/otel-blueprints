@@ -1,0 +1,146 @@
+#+title: Three Tier
+
+This example chains a couple of building blocks into a *three-tier* pipeline for all three signals: ~app -> telemetry-sidecar -> telemetry-gateway -> {traces,metrics,logs}-gateway~. Each tier has one job. The sidecar owns per-app concerns (identity, redaction, temporality), ~telemetry-gateway~ is the single in-cluster endpoint and a stateless router, and each signal gets its own gateway that can be sized, scaled and pointed at its own backend without touching the others.
+
+Notice this is just the base pattern, it could be mixed for example with kafka pattern, agent pattern, and so on. Config as well can also be improved, for example this doesn't sport a failover connector, and so on. But I think It get's a good point across, you can stack many collectors with different responsibilities and build a teleetry pipeline ✨
+
+The sidecar is the one from [[file:../3-sidecar-app/README.org][3-sidecar-app]] with ~otlp_grpc/gateway~ enabled. It still stamps ~platform.id~ from the pod's ~platform.shenzhou.io/id~ label, and now also the pod's ~k8s.namespace.name~, ~k8s.pod.name~ and ~k8s.node.name~ (with ~insert~, so an SDK that already detected them wins). It drops DEBUG and TRACE logs right at the source, so they never cost a network hop; records with no severity at all are kept. Its retry and queue cover a gateway that is restarting (you can see this right after applying, while the gateway comes up).
+
+~telemetry-gateway~ needs no ~routing~ connector to split by signal, collector pipelines are already one per signal, so each pipeline simply has its own exporter. What changes per signal is *how* it picks a pod on the next tier, and that follows from what each tier does:
+
+- *traces* go through ~load_balancing~ with ~routing_key: traceID~, so every span of a trace lands on the same ~traces-gateway~ pod and ~tail_sampling~ decides on the whole trace (same as [[file:../4-loadbalancing/README.org][4-loadbalancing]]: errors, >500ms and a 10% baseline).
+- *metrics* go through ~load_balancing~ with ~routing_key: streamID~, a hash of resource, scope, metric and point attributes, so every point of a series reaches the same ~metrics-gateway~ pod. That pod runs the ~interval~ processor, which keeps the latest value of each cumulative series and emits it once every 60s, so an app pushing every second costs the backend one point per minute. Spread a series over several pods and each one would emit its own copy. Gauges pass through untouched.
+- *logs* go through ~load_balancing~ with ~routing_key: resource~, so every log of a pod lands on the same ~logs-gateway~ pod. That is what ~log_dedup~ needs to merge repeats, and the pod identity the sidecar adds is what spreads the load (without it, every pod of a service would hash to the same place).
+
+~logs-gateway~ applies two reductions, in this order:
+
+1. A ~routing~ connector sends everything below ERROR (UNSPECIFIED included) through ~probabilistic_sampler~ at 10%. Errors skip it and are never sampled. The sampler needs randomness per record and *refuses* records without it (~fail_closed~ is on by default), so ~transform/record_uid~ first gives records with no trace ID a random ~log.record.uid~. Records that do have a trace ID are hashed on it, so a trace's logs are kept or dropped together.
+2. Both branches meet again through a ~forward~ connector into ~log_dedup~, which merges identical records (body, severity, resource and attributes) within 10s into one with a ~log_count~. Sampling first means a storm of repeats still shows up as one record, instead of its aggregate being sampled away 90% of the time. The sampler stamps every record with its own ~sampling.randomness~, which would make each one unique, so that attribute and ~log.record.uid~ are excluded from the match (and dropped from the output). ~sampling.threshold~ is kept: on a sampled aggregate, ~log_count~ counts sampled records, and the threshold (~e668~ is 10%) is what scales it back.
+
+~log_dedup~ holds state, yet ~logs-gateway~ still autoscales. A scale event only moves some resources to another pod, which leaves a few repeats unmerged for one interval. Nothing is dropped or decided wrong, unlike traces and metrics.
+
+All three ~load_balancing~ exporters use the ~k8s~ resolver over the headless Services, which needs get/list/watch on EndpointSlices; ~rbac.yaml~ gives ~telemetry-gateway~ its own ~telemetry-gateway-lb~ ServiceAccount with a Role scoped to ~platform-o11y~. They also enable the top-level ~retry_on_failure~ and ~sending_queue~, which are off by default: once the per-pod sub-exporter gives up, the data goes back through the ring and is re-routed to the pods that exist /now/ instead of being dropped with the pod that went away.
+
+Only ~telemetry-gateway~ and ~logs-gateway~ autoscale. ~traces-gateway~ and ~metrics-gateway~ run a fixed ~replicas: 3~ because every change in their pod count remaps trace IDs and streams to other pods: traces in flight are decided on partial data and moved series get an early, partial interval. Scale them deliberately.
+
+~telemetrygen~ in ~example~ gets the sidecar injected and runs one container per stream: ~checkout~ traces (only the 10% baseline survives), ~payments~ error traces (all kept), a cumulative Sum (rolled up to 60s), ~checkout~ INFO logs (10% kept, then merged: about one record with ~log_count: 10~ every 10s), ~checkout~ DEBUG logs (dropped by the sidecar) and ~payments~ ERROR logs (all kept, merged into one record with ~log_count: 100~ every 10s).
+
+~telemetry-sidecar~, ~telemetry-gateway~, ~traces-gateway~ and ~telemetrygen~ share their names with patterns 2-5, so applying this one replaces them. Existing app pods keep the sidecar config they were admitted with until they are restarted.
+
+#+begin_src d2 :file diagram.png :flags "--scale 1 --sketch" :exports results
+vars: {
+  d2-config: {
+    layout-engine: elk
+  }
+}
+
+direction: down
+
+classes: {
+  sidecar: {
+    style.stroke: "#1565c0"
+    style.bold: true
+  }
+  router: {
+    style.stroke: "#6a1b9a"
+    style.bold: true
+  }
+  stateful: {
+    style.stroke: "#2e7d32"
+    style.bold: true
+  }
+  stateless: {
+    style.stroke: "#ef6c00"
+    style.bold: true
+  }
+  control: {
+    style.stroke-dash: 4
+  }
+}
+
+app: "Pod telemetrygen (example)" {
+  gen: "telemetrygen\ntraces / metrics / logs"
+  otc: "telemetry-sidecar\nplatform.id, drop DEBUG" {class: sidecar}
+  gen -> otc: "OTLP 127.0.0.1:4317"
+}
+
+svc: "Service telemetry-gateway\n:4317 grpc / :4318 http" {
+  shape: oval
+}
+
+router: "telemetry-gateway\nautoscaled, stateless router" {
+  traces: "load_balancing\nrouting_key: traceID" {class: router}
+  metrics: "load_balancing\nrouting_key: streamID" {class: router}
+  logs: "load_balancing\nrouting_key: resource" {class: router}
+}
+
+slices: "EndpointSlices\ntraces/metrics/logs-gateway headless" {
+  shape: page
+}
+
+traces: "traces-gateway\ntail_sampling, fixed replicas" {
+  label.near: bottom-center
+  t_0: "traces-0" {class: stateful}
+  t_1: "traces-1" {class: stateful}
+  t_2: "traces-2" {class: stateful}
+}
+
+metrics: "metrics-gateway\ninterval 60s, fixed replicas" {
+  label.near: bottom-center
+  m_0: "metrics-0" {class: stateful}
+  m_1: "metrics-1" {class: stateful}
+  m_2: "metrics-2" {class: stateful}
+}
+
+logs: "logs-gateway\n10% below ERROR, log_dedup, autoscaled" {
+  label.near: bottom-center
+  l_0: "logs-0" {class: stateless}
+  l_n: "logs-N" {class: stateless}
+}
+
+debug: "debug exporter\n(placeholder backends)" {
+  shape: page
+}
+
+app.otc -> svc: "OTLP push"
+svc -> router: "any replica"
+slices -> router: "k8s resolver watch" {class: control}
+
+router.traces -> traces.t_0: "trace 1a2f…"
+router.traces -> traces.t_1
+router.traces -> traces.t_2
+router.metrics -> metrics.m_0: "stream 9b3c…"
+router.metrics -> metrics.m_1
+router.metrics -> metrics.m_2
+router.logs -> logs.l_0: "resource 4d1e…"
+router.logs -> logs.l_n
+
+traces -> debug
+metrics -> debug
+logs -> debug
+#+end_src
+
+#+RESULTS:
+[[file:diagram.png]]
+
+* Collector pipelines
+
+** telemetry-sidecar
+
+[[file:pipelines-telemetry-sidecar.png]]
+
+** telemetry-gateway
+
+[[file:pipelines-telemetry-gateway.png]]
+
+** traces-gateway
+
+[[file:pipelines-traces-gateway.png]]
+
+** metrics-gateway
+
+[[file:pipelines-metrics-gateway.png]]
+
+** logs-gateway
+
+[[file:pipelines-logs-gateway.png]]

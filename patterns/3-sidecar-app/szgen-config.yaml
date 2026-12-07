@@ -1,0 +1,36 @@
+opentelemetry:
+  resource:
+    attributes:
+      - name: service.name
+        value: "szgen"
+      - name: environment
+        value: "example"
+
+  meter_provider:
+    # NOTE: readers is a list, so it replaces szgen's default reader instead of merging; the endpoint has to be repeated here.
+    readers:
+      - periodic:
+          interval: 10000
+          timeout: 5000
+          exporter:
+            otlp_grpc:
+              endpoint: "http://127.0.0.1:4317"
+              insecure: true
+              compression: "gzip"
+              temporality_preference: "cumulative"
+
+metrics:
+  tasks:
+    - name: "http.server.request.total"
+      description: "Total number of HTTP server requests"
+      kind: "counter"
+      type: "int64"
+      unit: "{request}"
+      rate: "1s"
+      count: 100000000
+      value: "1"
+      generator: "constant"
+      attributes:
+        http.request.method: "GET"
+        http.route: "/api/users"
+        http.response.status_code: "200"

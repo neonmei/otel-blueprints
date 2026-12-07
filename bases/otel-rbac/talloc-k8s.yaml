@@ -1,0 +1,38 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: otel-targetallocator-kube-role
+rules:
+- apiGroups: [""]
+  resources:
+  - nodes
+  - nodes/metrics
+  - services
+  - endpoints
+  - pods
+  verbs: ["get", "list", "watch"]
+# NOTE: the prometheus-operator informers behind prometheusCR list/watch these as
+# PartialObjectMetadata to resolve the auth refs a monitor can carry
+# (bearerTokenSecret, basicAuth, authorization, tlsConfig). Without list it logs
+# "failed to list *v1.PartialObjectMetadata" in a hot loop.
+- apiGroups: [""]
+  resources:
+  - configmaps
+  - secrets
+  verbs: ["get", "list", "watch"]
+- apiGroups:
+  - discovery.k8s.io
+  resources:
+  - endpointslices
+  verbs: ["get", "list", "watch"]
+- apiGroups:
+  - networking.k8s.io
+  resources:
+  - ingresses
+  verbs: ["get", "list", "watch"]
+- nonResourceURLs: ["/metrics"]
+  verbs: ["get"]
+# NOTE: API discovery, the target allocator checks which API groups the cluster serves (e.g. monitoring.coreos.com
+# for prometheusCR). The operator warns about these missing on every Target Allocator CR it admits.
+- nonResourceURLs: ["/api", "/api/*", "/apis", "/apis/*"]
+  verbs: ["get"]

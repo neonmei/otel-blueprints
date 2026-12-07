@@ -1,0 +1,3 @@
+#+title: 0-shared
+
+Cluster-wide prerequisites every other pattern assumes: the prometheus-operator CRDs, cert-manager, the OpenTelemetry Operator, the Strimzi operator (Kafka), the collector RBAC and service accounts, ServiceMonitors, node-exporter and kube-state-metrics. Apply it first with server-side apply (the CRDs are too large for client-side apply) and give cert-manager and the operator a moment to come up before applying anything else.

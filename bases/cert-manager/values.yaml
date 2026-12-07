@@ -1,0 +1,95 @@
+---
+# The chart templates the CRDs, nothing else in this repo installs them.
+crds:
+  enabled: true
+  # NOTE: removing the CRDs garbage-collects every Certificate and Issuer in the
+  # cluster, keep them even if the release goes away.
+  keep: true
+
+global:
+  priorityClassName: system-cluster-critical
+
+# NOTE: a one-shot Job wrapped in helm hooks, it does not survive the trip
+# through `kustomize build` as anything useful.
+startupapicheck:
+  enabled: false
+
+# NOTE: the chart one covers controller, webhook and cainjector in a single
+# monitor and matches on targetPort, so it survives the service port renames the
+# chart keeps doing. Better than what we would hand-write.
+prometheus:
+  enabled: true
+  servicemonitor:
+    enabled: true
+
+# HA: all three components lease-elect a leader, the extra replica is a warm
+# standby rather than added throughput.
+replicaCount: 2
+
+podDisruptionBudget:
+  enabled: true
+  maxUnavailable: 1
+
+topologySpreadConstraints:
+- maxSkew: 1
+  topologyKey: topology.kubernetes.io/zone
+  whenUnsatisfiable: ScheduleAnyway
+  labelSelector:
+    matchLabels:
+      app.kubernetes.io/instance: cert-manager
+      app.kubernetes.io/component: controller
+
+resources:
+  requests:
+    cpu: 10m
+    memory: 64Mi
+  limits:
+    memory: 256Mi
+
+webhook:
+  replicaCount: 2
+
+  podDisruptionBudget:
+    enabled: true
+    maxUnavailable: 1
+
+  topologySpreadConstraints:
+  - maxSkew: 1
+    topologyKey: topology.kubernetes.io/zone
+    whenUnsatisfiable: ScheduleAnyway
+    labelSelector:
+      matchLabels:
+        app.kubernetes.io/instance: cert-manager
+        app.kubernetes.io/component: webhook
+
+  resources:
+    requests:
+      cpu: 10m
+      memory: 32Mi
+    limits:
+      memory: 128Mi
+
+cainjector:
+  replicaCount: 2
+
+  podDisruptionBudget:
+    enabled: true
+    maxUnavailable: 1
+
+  topologySpreadConstraints:
+  - maxSkew: 1
+    topologyKey: topology.kubernetes.io/zone
+    whenUnsatisfiable: ScheduleAnyway
+    labelSelector:
+      matchLabels:
+        app.kubernetes.io/instance: cert-manager
+        app.kubernetes.io/component: cainjector
+
+  # NOTE: this one caches every secret and CRD in the cluster, it needs the most
+  # headroom of the three.
+  resources:
+    requests:
+      cpu: 10m
+      memory: 128Mi
+    limits:
+      memory: 512Mi

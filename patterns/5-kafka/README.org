@@ -1,0 +1,96 @@
+#+title: Kafka Buffer
+
+This example showcases Kafka as a *durable buffer* between trace ingestion and trace processing. This pattern in particular I've seen it run at scale with 200M spans/minute at MercadoLibre and recently being implemented at Galicia Bank. Here ~traces-gateway~ only accepts OTLP and produces it to Kafka; ~traces-consumer~ reads from Kafka at its own pace and exports to the final storage backend. A slow or unavailable backend, or a consumer that is down for a deploy, turns into consumer lag instead of dropped spans, and both sides scale on their own.
+
+Kafka runs as the ~telemetry-buffer~ cluster managed by the Strimzi operator. This is only ✨for demo purposes✨ and should not be done on production (If you're on AWS, please evaluate something like MSK or Confluent and save yourself a headache). Now, this kafka runs a single KRaft node acting as controller and broker, with a 5Gi persistent volume so the buffer survives a broker restart. The ~otlp_spans~ topic has 6 partitions, keeps data for 1h and caps each partition at 512Mi but in production it should be way more (take the time to make a good estimation, how much time you need in case of an outage, are your spans critical for the business or not?). Topics are owned by ~KafkaTopic~ resources, broker-side auto creation is off and so is the exporter's.
+
+The gateway keys every record by trace ID (~partition_traces_by_id~), so a whole trace lands in one partition and is read by one consumer: a consumer could tail sample without the ~load_balancing~ tier from [[file:../4-loadbalancing/README.org][4-loadbalancing]] (So this opens the possibility for ~telemetry-gateway~ -in a multi-tier setup- to simply dump the traces to kafka and have the consumer around). The consumer group ~traces-consumer~ starts from the earliest offset, so a new group drains what is already buffered, and commits offsets only after the pipeline accepted the data. That makes delivery at-least-once: a consumer crash between export and commit replays those records, so expect occasional duplicates. Consumers past the partition count sit idle, which is why the consumer autoscaler stops at 6.
+
+To see the buffer at work, stop the consumers and watch the lag grow while the gateway keeps producing without errors, then bring them back and watch it drain:
+
+#+begin_src sh
+kubectl -n platform-o11y patch otelcol traces-consumer --type json \
+  -p '[{"op":"remove","path":"/spec/autoscaler"},{"op":"replace","path":"/spec/replicas","value":0}]'
+kubectl -n platform-o11y exec telemetry-buffer-dual-role-0 -- \
+  /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --describe --group traces-consumer
+kubectl -n platform-o11y patch otelcol traces-consumer --type json -p '[{"op":"remove","path":"/spec/replicas"}]'
+kubectl apply -f traces-consumer-otel.yaml
+#+end_src
+
+The trade-offs are one more stateful system to run and size, added end-to-end latency, and at-least-once duplicates. For real use go to 3 nodes, replication factor 3 and ~min.insync.replicas: 2~, so ~acks=all~ actually means more than one copy.
+
+~traces-gateway~ and ~telemetrygen~ share their names with the ones in [[file:../4-loadbalancing/README.org][4-loadbalancing]], so applying this pattern replaces them.
+
+#+begin_src d2 :file diagram.png :flags "--scale 1 --sketch" :exports results
+vars: {
+  d2-config: {
+    layout-engine: elk
+  }
+}
+
+direction: down
+
+classes: {
+  gateway: {
+    style.stroke: "#1565c0"
+    style.bold: true
+  }
+  consumer: {
+    style.stroke: "#2e7d32"
+    style.bold: true
+  }
+  partition: {
+    shape: cylinder
+  }
+}
+
+gen: "telemetrygen (example)\ncheckout"
+
+svc: "Service\n:4317 grpc / :4318 http" {
+  shape: oval
+}
+
+gateway: "Deployment traces-gateway\nkafka exporter, key: trace ID" {
+  gw_0: "gateway-0" {class: gateway}
+  gw_n: "gateway-N" {class: gateway}
+}
+
+kafka: "Kafka telemetry-buffer (Strimzi, KRaft)\ntopic otlp_spans, 1h retention" {
+  p0: "p0" {class: partition}
+  p1: "p1" {class: partition}
+  p2: "p2" {class: partition}
+  p3: "p3" {class: partition}
+  p4: "p4" {class: partition}
+  p5: "p5" {class: partition}
+}
+
+consumer: "Deployment traces-consumer\nconsumer group traces-consumer" {
+  label.near: bottom-center
+  c_0: "consumer-0\np0 p3 p4" {class: consumer}
+  c_1: "consumer-1\np1 p2 p5" {class: consumer}
+}
+
+debug: "debug exporter\n(placeholder backend)" {
+  shape: page
+}
+
+gen -> svc: "OTLP push"
+svc -> gateway: "any replica"
+gateway -> kafka: "produce, acks=all"
+kafka -> consumer.c_0: "poll"
+kafka -> consumer.c_1: "poll"
+consumer -> debug: "export, then commit"
+#+end_src
+
+#+RESULTS:
+[[file:diagram.png]]
+
+* Collector pipelines
+
+** traces-gateway
+
+[[file:pipelines-traces-gateway.png]]
+
+** traces-consumer
+
+[[file:pipelines-traces-consumer.png]]

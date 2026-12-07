@@ -1,0 +1,69 @@
+---
+apiVersion: kafka.strimzi.io/v1
+kind: KafkaNodePool
+metadata:
+  name: dual-role
+  namespace: platform-o11y
+  labels:
+    strimzi.io/cluster: telemetry-buffer
+spec:
+  # NOTE: single KRaft node, for real use go to 3 replicas and raise the replication factors / min.insync.replicas below
+  replicas: 1
+  roles:
+  - controller
+  - broker
+  storage:
+    type: jbod
+    volumes:
+    - id: 0
+      type: persistent-claim
+      size: 5Gi
+      kraftMetadata: shared
+  resources:
+    requests:
+      cpu: 500m
+      memory: 1Gi
+    limits:
+      memory: 1536Mi
+---
+apiVersion: kafka.strimzi.io/v1
+kind: Kafka
+metadata:
+  name: telemetry-buffer
+  namespace: platform-o11y
+spec:
+  kafka:
+    version: 4.3.2
+    metadataVersion: 4.3-IV0
+    listeners:
+    - name: plain
+      port: 9092
+      type: internal
+      tls: false
+    config:
+      offsets.topic.replication.factor: 1
+      transaction.state.log.replication.factor: 1
+      transaction.state.log.min.isr: 1
+      default.replication.factor: 1
+      min.insync.replicas: 1
+      # NOTE: topics are owned by KafkaTopic resources
+      auto.create.topics.enable: false
+  entityOperator:
+    topicOperator: {}
+---
+apiVersion: kafka.strimzi.io/v1
+kind: KafkaTopic
+metadata:
+  name: otlp-spans
+  namespace: platform-o11y
+  labels:
+    strimzi.io/cluster: telemetry-buffer
+spec:
+  # NOTE: the collector's default traces topic, Kubernetes names can't hold underscores
+  topicName: otlp_spans
+  partitions: 6
+  replicas: 1
+  config:
+    retention.ms: 3600000
+    # NOTE: 512Mi per partition, 6 partitions stay under the 5Gi volume
+    retention.bytes: 536870912

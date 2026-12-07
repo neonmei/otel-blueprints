@@ -1,0 +1,165 @@
+---
+apiVersion: opentelemetry.io/v1beta1
+kind: OpenTelemetryCollector
+metadata:
+  name: logs-gateway
+  namespace: platform-o11y
+spec:
+  # NOTE: autoscaled even though log_dedup holds state. A scale event only moves some resources to another pod,
+  # which costs a few repeats that are not merged for one interval, nothing is dropped or decided wrong.
+  mode: deployment
+
+  autoscaler:
+    minReplicas: 2
+    maxReplicas: 6
+    targetCPUUtilization: 60
+
+  topologySpreadConstraints:
+  - maxSkew: 1
+    topologyKey: topology.kubernetes.io/zone
+    whenUnsatisfiable: DoNotSchedule
+    labelSelector:
+      matchLabels:
+        app.kubernetes.io/component: opentelemetry-collector
+        app.kubernetes.io/instance: platform-o11y.logs-gateway
+
+  hostNetwork: false
+  hostPID: false
+  # NOTE: image runs as 10001:10001, pinned here so it is not left implicit
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 10001
+    runAsGroup: 10001
+    seccompProfile:
+      type: RuntimeDefault
+  securityContext:
+    privileged: false
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop:
+      - ALL
+
+  resources:
+    requests:
+      cpu: 200m
+      memory: 256Mi
+    limits:
+      memory: 512Mi
+
+  livenessProbe:
+    initialDelaySeconds: 10
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 3
+  readinessProbe:
+    periodSeconds: 5
+    timeoutSeconds: 3
+    failureThreshold: 3
+
+  config:
+    extensions:
+      health_check:
+        endpoint: 0.0.0.0:13133
+
+    receivers:
+      otlp:
+        protocols:
+          grpc:
+            endpoint: 0.0.0.0:4317
+          http:
+            endpoint: 0.0.0.0:4318
+
+    processors:
+      # NOTE: memory_limiter goes first in every pipeline so it can refuse data before anything else allocates, batch goes last.
+      memory_limiter:
+        check_interval: 1s
+        limit_percentage: 80
+        spike_limit_percentage: 25
+      # NOTE: the sampler needs randomness per record and refuses records without it. A trace ID is used when present,
+      # so a trace's logs are kept or dropped together, the rest get a random log.record.uid.
+      transform/record_uid:
+        error_mode: ignore
+        log_statements:
+        - set(log.attributes["log.record.uid"], UUID()) where log.trace_id == TraceID(0x00000000000000000000000000000000)
+      probabilistic_sampler:
+        sampling_percentage: 10
+        from_attribute: log.record.uid
+      # NOTE: the per-record sampling attributes would make every sampled record unique, excluded fields are also
+      # dropped from the emitted record.
+      log_dedup:
+        interval: 10s
+        exclude_fields:
+        - attributes.log\.record\.uid
+        - attributes.sampling\.randomness
+      batch:
+        send_batch_size: 10000
+        send_batch_max_size: 11000
+        timeout: 2s
+
+    connectors:
+      routing/severity:
+        default_pipelines:
+        - logs/out
+        table:
+        # NOTE: everything below ERROR is sampled, UNSPECIFIED included. Errors are never sampled, only deduplicated.
+        - condition: log.severity_number < SEVERITY_NUMBER_ERROR
+          pipelines:
+          - logs/sampled
+      forward/sampled: {}
+
+    exporters:
+      # NOTE: placeholder until logs get a real backend.
+      debug:
+        verbosity: basic
+
+    service:
+      telemetry:
+        metrics:
+          level: detailed
+          readers:
+          - periodic:
+              interval: 10000
+              exporter:
+                otlp:
+                  default_histogram_aggregation: base2_exponential_bucket_histogram
+                  endpoint: http://127.0.0.1:4318
+                  protocol: http/protobuf
+                  temporality_preference: cumulative
+        logs:
+          encoding: json
+      extensions:
+      - health_check
+      pipelines:
+        logs:
+          receivers:
+          - otlp
+          processors:
+          - memory_limiter
+          exporters:
+          - routing/severity
+        logs/sampled:
+          receivers:
+          - routing/severity
+          processors:
+          - transform/record_uid
+          - probabilistic_sampler
+          exporters:
+          - forward/sampled
+        logs/out:
+          receivers:
+          - routing/severity
+          - forward/sampled
+          processors:
+          - log_dedup
+          - batch
+          exporters:
+          - debug
+        metrics:
+          receivers:
+          - otlp
+          processors:
+          - memory_limiter
+          - batch
+          exporters:
+          - debug

@@ -1,0 +1,83 @@
+#+title: Gateway
+
+This example showcases a Gateway pattern, which mainly focuses on app-level telemetry and could be used for other purposes like load-balacing. This is best combined with the ~Agent pattern~.
+
+A gateway is useful when you want a single in-cluster endpoint that apps push OTLP to, so they never need to know the backend, its credentials or its quirks: only the gateway holds the exporter config, which means swapping the backend happens in one place without touching apps. Because it scales by replicas instead of by nodes, it also suits cluster-wide scrape targets (kube-state-metrics, ServiceMonitors) that don't map to any particular node. The trade-off is an extra network hop and losing node-local context, so it pairs well with, rather than replaces, a per-node agent.
+
+The gateway runs metrics, traces and logs pipelines off the same ~otlp/gateway~ receiver (metrics also get the ~prometheus~ scrapes). No backend is wired yet, so all three pipelines export to ~debug~ as a placeholder.
+
+#+begin_src d2 :file diagram.png :flags "--scale 1 --sketch" :exports results
+vars: {
+  d2-config: {
+    layout-engine: elk
+  }
+}
+
+direction: down
+
+classes: {
+  gateway: {
+    style.stroke: "#1565c0"
+    style.bold: true
+  }
+  control: {
+    style.stroke-dash: 4
+  }
+  shard: {
+    label.near: bottom-center
+    style.stroke-dash: 2
+  }
+}
+
+ta: "Target Allocator\nallocationStrategy: consistent-hashing"
+apps: "instrumented apps\n(OTel SDK)"
+
+svc: "Service\n:4317 grpc / :4318 http" {
+  shape: oval
+}
+
+gateway: "StatefulSet telemetry-gateway" {
+  gw_0: "gateway-0" {class: gateway}
+  gw_1: "gateway-1" {class: gateway}
+  gw_n: "gateway-N" {class: gateway}
+}
+
+shard_0: "shard 0 (targets on any node)" {
+  class: shard
+  coredns: "coredns\n(ServiceMonitor)"
+  ksm: "kube-state-metrics"
+}
+shard_1: "shard 1 (targets on any node)" {
+  class: shard
+  karpenter: "karpenter\n(ServiceMonitor)"
+  annotated: "pods with\nprometheus.io/scrape: true"
+}
+shard_n: "shard N (targets on any node)" {
+  class: shard
+  node_exporter: "node-exporter\n(ServiceMonitor)"
+  kubelet: "kubelet / cadvisor\n(direct :10250)"
+}
+
+debug: "debug exporter\n(placeholder backend)" {
+  shape: page
+}
+
+apps -> svc: "OTLP push\n(max_connection_age 5m\nrebalances gRPC)"
+svc -> gateway: "load balanced"
+ta -> gateway: "one shard per replica" {class: control}
+
+gateway.gw_0 -> shard_0: scrape
+gateway.gw_1 -> shard_1: scrape
+gateway.gw_n -> shard_n: scrape
+
+gateway -> debug: "metrics, traces, logs"
+#+end_src
+
+#+RESULTS:
+[[file:diagram.png]]
+
+* Collector pipelines
+
+** telemetry-gateway
+
+[[file:pipelines-telemetry-gateway.png]]

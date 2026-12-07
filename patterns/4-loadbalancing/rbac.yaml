@@ -1,0 +1,38 @@
+---
+# NOTE: the load_balancing k8s resolver watches discovery.k8s.io EndpointSlices of the traces-gateway Service.
+# That is all the gateway needs, so instead of the cluster-wide otel-collector ClusterRole it gets its own SA
+# with a Role scoped to platform-o11y.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: telemetry-gateway-lb
+  namespace: platform-o11y
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: telemetry-gateway-lb
+  namespace: platform-o11y
+rules:
+- apiGroups:
+  - discovery.k8s.io
+  resources:
+  - endpointslices
+  verbs:
+  - get
+  - list
+  - watch
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: telemetry-gateway-lb
+  namespace: platform-o11y
+subjects:
+- kind: ServiceAccount
+  name: telemetry-gateway-lb
+  namespace: platform-o11y
+roleRef:
+  kind: Role
+  name: telemetry-gateway-lb
+  apiGroup: rbac.authorization.k8s.io

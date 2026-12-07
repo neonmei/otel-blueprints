@@ -1,0 +1,24 @@
+#+title: patterns
+
+** Shared
+[[file:0-shared][0-shared]] holds the cluster-wide prerequisites every other pattern assumes: the prometheus-operator CRDs, cert-manager, the OpenTelemetry Operator, the Strimzi operator (Kafka), the collector RBAC and service accounts, ServiceMonitors, node-exporter and kube-state-metrics. Apply it first with server-side apply (the CRDs are too large for client-side apply) and give cert-manager and the operator a moment to come up before applying anything else.
+
+** Building Blocks
+Patterns numbered with 1-3 are the building block patterns from which tiered or more complex patterns emerge.
+
+[[file:1-agent-infra/README.org][1-agent-infra]] runs ~telemetry-agent~ as a DaemonSet, one collector per node working only at node scope: it scrapes its own node's kubelet and cAdvisor plus the ServiceMonitor targets the Target Allocator assigns per node, tails the node's pod logs, enriches everything with k8s metadata and ships it to Grafana Cloud with credentials pulled through an ExternalSecret.
+
+[[file:2-gateway-infra/README.org][2-gateway-infra]] runs ~telemetry-gateway~ as an autoscaled StatefulSet, a single in-cluster OTLP endpoint apps push to so only the gateway knows the backend. It also takes the cluster-wide scrapes (kube-state-metrics, annotated pods, control plane), sharded across replicas by the Target Allocator, and for now exports every signal to ~debug~.
+
+[[file:3-sidecar-app/README.org][3-sidecar-app]] injects ~telemetry-sidecar~ into each app pod through the operator's webhook, from one shared definition in ~platform-o11y~ referenced as ~platform-o11y/telemetry-sidecar~. The demo app szgen pushes OTLP to the sidecar over localhost, which stamps a ~platform.id~ from the pod's label and prints everything with ~debug~ (or forwards to the gateway once uncommented).
+
+** Tiered
+Patterns built by chaining the building blocks.
+
+[[file:4-loadbalancing/README.org][4-loadbalancing]] splits the gateway in two tiers for tail sampling: ~telemetry-gateway~ routes spans by trace ID with the ~load_balancing~ exporter (pods discovered through EndpointSlices), so each trace lands whole on one ~traces-gateway~ replica, which keeps errors, slow traces and a 10% baseline. ~telemetrygen~ produces traffic for each policy.
+
+[[file:5-kafka/README.org][5-kafka]] puts a Strimzi-managed Kafka between ingestion and processing: ~traces-gateway~ produces OTLP to the ~otlp_spans~ topic keyed by trace ID and ~traces-consumer~ reads it as a consumer group, committing only after export. A slow backend or a stopped consumer becomes lag instead of dropped spans, and both sides scale independently.
+
+[[file:6-two-tier/README.org][6-two-tier]] joins 1-agent-infra and 2-gateway-infra side by side, inspired by Skyscanner's setup: ~telemetry-agent~ owns infrastructure, every scrape through its single per-node Target Allocator (targets with no node fall back to consistent hashing) plus pod logs from stdout, and ~telemetry-gateway~ owns applications, the OTLP apps push to it. The gateway derives cumulative RED metrics with ~spanmetrics~, labelled per replica so replicas don't overwrite each other's series.
+
+[[file:7-three-tier/README.org][7-three-tier]] chains everything for every signal: app -> ~telemetry-sidecar~ -> ~telemetry-gateway~ -> one gateway per signal. The router sends traces by trace ID to ~traces-gateway~ (tail sampling), metrics by stream ID to ~metrics-gateway~ (60s ~interval~ rollup) and logs by resource to the autoscaled ~logs-gateway~, all through ~load_balancing~. The sidecar drops DEBUG logs at the source, and ~logs-gateway~ samples everything below ERROR at 10% before merging repeats with ~log_dedup~. ~telemetrygen~ runs with the sidecar injected and produces all three.

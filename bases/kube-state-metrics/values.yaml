@@ -1,0 +1,35 @@
+---
+# NOTE: discovery is ServiceMonitor-based via the target allocator, the scrape
+# annotation would only invite a second, annotation-driven scrape.
+prometheusScrape: false
+
+prometheus:
+  monitor:
+    enabled: true
+    http:
+      # NOTE: This is required for kubecost to work and avoid label re-writing
+      honorLabels: true
+
+# Exposes KSM's own process/scrape-health metrics on the `metrics` port (8081);
+# the chart adds it as a second endpoint on the same ServiceMonitor.
+selfMonitor:
+  enabled: true
+
+# Trim watches we never query: these cost memory and apiserver watch load even
+# when nothing ships them.
+collectorsExclude:
+- configmaps
+- endpointslices
+- leases
+- limitranges
+- mutatingwebhookconfigurations
+- secrets
+- validatingwebhookconfigurations
+
+# NOTE: no cpu limit on purpose, the list/watch bursts throttle badly under one.
+resources:
+  requests:
+    cpu: 20m
+    memory: 128Mi
+  limits:
+    memory: 512Mi

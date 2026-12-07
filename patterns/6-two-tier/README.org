@@ -1,0 +1,109 @@
+#+title: Two Tier
+
+This example joins [[file:../1-agent-infra/README.org][1-agent-infra]] and [[file:../2-gateway-infra/README.org][2-gateway-infra]] into the classic two-tier layout: a per-node agent and a cluster-wide gateway, running side by side rather than chained. It is inspired by how Skyscanner runs collectors across their production clusters [1], adapted to the building blocks in this repo. Nothing fancy:
+
+- ~telemetry-agent~ (DaemonSet) owns *infrastructure*: every scrape in the cluster and the node's pod logs, enriched with ~k8sattributes~ and ~resource_detection~. Its job list is 1-agent-infra's (kubelet, cadvisor, ServiceMonitors) plus the cluster-wide jobs from 2-gateway-infra (annotated pods and Services, API server, control plane, metrics-server).
+- ~telemetry-gateway~ (Deployment) owns *applications*: the OTLP traces, metrics and logs apps push to its Service. It scrapes nothing, derives RED metrics from spans with ~spanmetrics~ and autoscales freely.
+
+The split follows a distinction /Observability Engineering/ [2] draws between monitoring and observability: infrastructure is watched as aggregate, node-scoped metrics, while applications are understood through high-cardinality events and traces you can slice after the fact. Each tier is sized, scaled and secured for one of those jobs. The agent needs host access (it reads ~/var/log/pods~ as root, read-only) and runs exactly one per node; the gateway needs no host access and scales with request volume.
+
+There is a single Target Allocator, the agent's, with ~allocationStrategy: per-node~: each target goes to the agent on the node it runs on, so scrapes stay node-local. Some targets have no node at all (the API server endpoints, and on EKS the scheduler and controller-manager served through it), and per-node alone silently drops them. The operator's ~operator.targetallocator.fallbackstrategy~ feature gate, enabled in ~bases/otel-operator~, hands those to one agent by consistent hashing instead.
+
+Logs can take either road: stdout is tailed by the agent, and apps that export OTLP logs reach the gateway. Pick one per app, or the same lines arrive twice.
+
+#+begin_src d2 :file diagram.png :flags "--scale 1 --sketch" :exports results
+vars: {
+  d2-config: {
+    layout-engine: elk
+  }
+}
+
+direction: down
+
+classes: {
+  agent: {
+    style.stroke: "#1565c0"
+    style.bold: true
+  }
+  gateway: {
+    style.stroke: "#2e7d32"
+    style.bold: true
+  }
+  control: {
+    style.stroke-dash: 4
+  }
+}
+
+svc: "Service telemetry-gateway\n:4317 grpc / :4318 http" {
+  shape: oval
+}
+
+cluster: "no-node targets (fallback)\nAPI server, control plane" {
+  shape: page
+}
+
+gateway: "Deployment telemetry-gateway\nautoscaled" {
+  gw_0: "gateway-0\nspanmetrics" {class: gateway}
+  gw_n: "gateway-N" {class: gateway}
+}
+
+ta: "Target Allocator\nper-node, fallback consistent-hashing"
+
+agents: "DaemonSet telemetry-agent: one per node" {
+  label.near: bottom-center
+  direction: right
+
+  node_1: "Node 1" {
+    app: "Pod telemetrygen (example)" {
+      traces: "traces"
+      metrics: "metrics"
+      logs: "logs"
+    }
+    disk: "/var/log/pods" {shape: cylinder}
+    kubelet: "kubelet / cadvisor"
+    agent: "telemetry-agent" {class: agent}
+    app.logs -> disk: "stdout"
+    agent -> kubelet: scrape
+    agent -> disk: tail
+  }
+
+  node_n: "Node N" {
+    disk: "/var/log/pods" {shape: cylinder}
+    kubelet: "kubelet / cadvisor"
+    agent: "telemetry-agent" {class: agent}
+    agent -> kubelet: scrape
+    agent -> disk: tail
+  }
+}
+
+backend: "backend\n(debug placeholder)" {
+  shape: page
+}
+
+agents.node_1.app.traces -> svc: "OTLP"
+agents.node_1.app.metrics -> svc: "OTLP"
+svc -> gateway: "any replica"
+agents.node_n.agent -> cluster
+ta -> agents.node_1.agent: "node 1 targets" {class: control}
+ta -> agents.node_n.agent: "node N targets" {class: control}
+
+gateway -> backend: "app telemetry, span metrics"
+agents -> backend: "infra metrics, pod logs"
+#+end_src
+
+#+RESULTS:
+[[file:diagram.png]]
+
+* Collector pipelines
+
+** telemetry-agent
+
+[[file:pipelines-telemetry-agent.png]]
+
+** telemetry-gateway
+
+[[file:pipelines-telemetry-gateway.png]]
+
+* Sources
+1. Johanna Öjeling, Juliano Costa, Tristan Sloughter and Neil Fordyce, "Skyscanner: Managing OpenTelemetry Collectors across 24 production clusters", OpenTelemetry reference implementations. See: https://opentelemetry.io/docs/guidance/reference-implementations/skyscanner/
+2. Charity Majors, Liz Fong-Jones and George Miranda, /Observability Engineering: Achieving Production Excellence/, Second edition, O'Reilly Media. See The deployment patterns chapter.
